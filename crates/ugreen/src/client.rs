@@ -205,7 +205,14 @@ impl Client {
             "keepalive": keepalive,
             "is_simple": true
         }))?;
-        let data = self.api_value("POST", "/ugreen/v1/verify/login", None, false, Some(&body), &json_headers())?;
+        let data = self
+            .api_value("POST", "/ugreen/v1/verify/login", None, false, Some(&body), &json_headers())
+            .map_err(|e| match e {
+                Error::Api { code: 1003, .. } => Error::Other(
+                    "UGOS rejected the account or password (1003). Use the account's login name, not its display name or a folder name, and confirm the password in the UGOS web UI. The folder root type (3/4) does not affect login.".into(),
+                ),
+                other => other,
+            })?;
         self.login_from_data(data, keepalive)
     }
 
