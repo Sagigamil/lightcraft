@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, channel},
+        mpsc::{Receiver, TryRecvError, channel},
     },
     time::{Duration, Instant},
 };
@@ -624,7 +624,14 @@ impl App {
     /// Create `<selected shared folder>/<album name>` and sync the album through UGREENlink.
     fn sync_album_to_ugreen(&mut self, id: u64) -> Result<(), String> {
         if self.sync_rx.is_some() {
-            return Err("A destination sync is already running".into());
+            // One worker at a time, but a manual sync should not be lost: run it next.
+            if !self.sync_queue.contains(&id) {
+                self.sync_queue.push_back(id);
+                let name =
+                    self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
+                self.ugreen_ui.status = format!("Queued \"{name}\" for sync");
+            }
+            return Ok(());
         }
         let connection = self.ugreen.connection().ok_or("Connect UGREENlink in the UGREEN settings first")?;
         let mut folder = self.ugreen_ui.folder.trim().to_string();
@@ -710,7 +717,8 @@ impl App {
         self.last_poll = Instant::now();
         #[cfg(debug_assertions)]
         if let Some(library) = self.inner.session.library.as_ref() {
-            let trigger = library.dir.join("sync-all-now");
+            let dir = library.dir.clone();
+            let trigger = dir.join("sync-all-now");
             if trigger.exists() {
                 let _ = std::fs::remove_file(&trigger);
                 let mut albums: Vec<(usize, u64)> =
@@ -720,6 +728,18 @@ impl App {
                 self.sync_queue.extend(albums.into_iter().map(|(_, id)| id));
                 self.start_next_queued_sync(ctx);
             }
+            let one = dir.join("sync-album-now");
+            if one.exists() {
+                let requested = std::fs::read_to_string(&one).ok().and_then(|s| s.trim().parse::<u64>().ok());
+                let _ = std::fs::remove_file(&one);
+                let error_path = dir.join("sync-error.txt");
+                let _ = std::fs::remove_file(&error_path);
+                if let Some(id) = requested
+                    && let Err(e) = self.sync_album_to_ugreen(id)
+                {
+                    let _ = std::fs::write(error_path, e);
+                }
+            }
         }
         // Worker results: connect and sync never touch the UI thread while the network runs.
         let connected = self.connect_rx.as_ref().and_then(|rx| rx.try_recv().ok());
@@ -727,7 +747,18 @@ impl App {
             self.connect_rx = None;
             self.finish_connect(result);
         }
-        let synced = self.sync_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        let synced = match self.sync_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(outcome)) => Some(outcome),
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.sync_rx = None;
+                self.sync_album = None;
+                self.sync_progress = None;
+                self.inner.toast_error(ctx, "The sync worker stopped unexpectedly; retry the sync");
+                self.start_next_queued_sync(ctx);
+                None
+            }
+            _ => None,
+        };
         if let Some(outcome) = synced {
             self.sync_rx = None;
             self.sync_album = None;
@@ -1087,7 +1118,10 @@ impl eframe::App for App {
         if sync_ugreen {
             if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
                 match self.sync_album_to_ugreen(id.0) {
-                    Ok(()) => self.inner.toast(&ctx, "Synced the album to UGREENlink"),
+                    Ok(()) => {
+                        let queued = self.sync_queue.contains(&id.0);
+                        self.inner.toast(&ctx, if queued { "Sync queued" } else { "Sync started" });
+                    }
                     Err(e) => self.inner.toast_error(&ctx, e),
                 }
             } else {
@@ -1098,8 +1132,18 @@ impl eframe::App for App {
             if !self.ugreen.is_connected() {
                 self.inner.toast_error(&ctx, "Connect UGREENlink in the UGREEN settings first");
             } else {
-                let mut albums: Vec<(usize, u64)> =
-                    self.inner.session.catalog.albums().filter(|a| !a.folder && !a.photos.is_empty()).map(|a| (a.photos.len(), a.id.0)).collect();
+                let mut albums: Vec<(usize, u64)> = {
+                    // Only albums the user already bound: a newly created album stays local until
+                    // they press "Sync to UGREEN" on it.
+                    let bound: std::collections::HashSet<u64> = self.inner.session.destinations.records.iter().map(|r| r.album.0).collect();
+                    self.inner
+                        .session
+                        .catalog
+                        .albums()
+                        .filter(|a| !a.folder && !a.photos.is_empty() && bound.contains(&a.id.0))
+                        .map(|a| (a.photos.len(), a.id.0))
+                        .collect()
+                };
                 // Small albums first, so a big album does not hold up the whole pass.
                 albums.sort_unstable();
                 self.sync_queue.clear();
