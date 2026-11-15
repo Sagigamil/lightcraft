@@ -42,6 +42,14 @@ struct SyncOutcome {
 }
 
 #[derive(Default)]
+struct SyncProgress {
+    completed: AtomicU64,
+    total: AtomicU64,
+    files: AtomicU64,
+    total_files: AtomicU64,
+}
+
+#[derive(Default)]
 struct UgreenUi {
     open: bool,
     alias: String,
@@ -64,6 +72,7 @@ struct App {
     connect_rx: Option<Receiver<Result<super::ugreen::Connect, String>>>,
     sync_rx: Option<Receiver<SyncOutcome>>,
     sync_album: Option<u64>,
+    sync_progress: Option<Arc<SyncProgress>>,
     /// Last catalog revision seen by the auto-sync debounce.
     auto_rev: u64,
     /// When the idle debounce expires; `None` means nothing to sync.
@@ -403,6 +412,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 connect_rx: None,
                 sync_rx: None,
                 sync_album: None,
+                sync_progress: None,
                 auto_rev: 0,
                 auto_at: None,
                 destination_pick: None,
@@ -603,16 +613,24 @@ impl App {
         }
         let job = self.inner.session.destination_job(lightcraft_catalog::AlbumId(id)).map_err(|e| e.to_string())?;
         let io = self.inner.session.destination_io.clone().ok_or("Destination storage is unavailable")?;
+        let progress = Arc::new(SyncProgress::default());
+        let worker_progress = progress.clone();
         let (tx, rx) = channel();
         std::thread::Builder::new()
             .name("ugreen-sync".into())
             .spawn(move || {
-                let result = job.run(&io);
+                let result = job.run_with_progress(&io, &|p| {
+                    worker_progress.completed.store(p.completed_bytes, Ordering::Relaxed);
+                    worker_progress.total.store(p.total_bytes, Ordering::Relaxed);
+                    worker_progress.files.store(p.files, Ordering::Relaxed);
+                    worker_progress.total_files.store(p.total_files, Ordering::Relaxed);
+                });
                 let _ = tx.send(SyncOutcome { album: id, result });
             })
             .map_err(|e| e.to_string())?;
         self.sync_rx = Some(rx);
         self.sync_album = Some(id);
+        self.sync_progress = Some(progress);
         self.ugreen_ui.status = format!("Syncing \"{name}\"…");
         Ok(())
     }
@@ -632,6 +650,7 @@ impl App {
         if let Some(outcome) = synced {
             self.sync_rx = None;
             self.sync_album = None;
+            self.sync_progress = None;
             match outcome.result {
                 Ok(result) => match self.inner.session.destination_apply(lightcraft_catalog::AlbumId(outcome.album), result) {
                     Ok(v) => {
@@ -923,6 +942,22 @@ impl eframe::App for App {
         if let Some(album) = status_album
             && let Some(status) = self.inner.session.destination_status(album)
         {
+            let live = self.sync_album == Some(album.0);
+            let (label, files, completed, total) = if live {
+                self.sync_progress.as_ref().map_or_else(
+                    || ("Syncing".to_string(), status.verified_files, status.completed_bytes, status.total_bytes),
+                    |p| {
+                        (
+                            "Syncing".to_string(),
+                            usize::try_from(p.files.load(Ordering::Relaxed)).unwrap_or(usize::MAX),
+                            p.completed.load(Ordering::Relaxed),
+                            p.total.load(Ordering::Relaxed),
+                        )
+                    },
+                )
+            } else {
+                (status.label.clone(), status.verified_files, status.completed_bytes, status.total_bytes)
+            };
             let mut retry = false;
             egui::Panel::top("destination-status").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -932,11 +967,8 @@ impl eframe::App for App {
                         lightcraft_catalog::destination::SyncDot::Green => egui::Color32::from_rgb(52, 170, 85),
                     };
                     ui.colored_label(color, "*");
-                    ui.label(format!(
-                        "{} - {} verified file(s), {} / {} bytes",
-                        status.label, status.verified_files, status.completed_bytes, status.total_bytes
-                    ));
-                    let progress = if status.total_bytes == 0 { 0.0 } else { status.completed_bytes as f32 / status.total_bytes as f32 };
+                    ui.label(format!("{label} - {files} file(s), {completed} / {total} bytes"));
+                    let progress = if total == 0 { 0.0 } else { completed as f32 / total as f32 };
                     ui.add(egui::ProgressBar::new(progress).desired_width(140.0).show_percentage());
                     if status.error.is_some() {
                         retry = true;

@@ -295,6 +295,14 @@ pub struct DestinationJob {
     pub now: String,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DestinationProgress {
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub files: u64,
+    pub total_files: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct DestinationJobResult {
     pub record: DestinationRecord,
@@ -308,7 +316,20 @@ pub struct DestinationJobResult {
 impl DestinationJob {
     /// Copy, verify and publish; no `Session`, catalog or UI access. Returns the record to apply.
     pub fn run(&self, io: &Arc<dyn DestinationIo>) -> std::result::Result<DestinationJobResult, String> {
+        self.run_with_progress(io, &|_| {})
+    }
+
+    /// [`DestinationJob::run`] reporting one update after each photo is copied and its edit
+    /// document is written. The closure runs on the worker thread.
+    pub fn run_with_progress(
+        &self,
+        io: &Arc<dyn DestinationIo>,
+        progress: &dyn Fn(DestinationProgress),
+    ) -> std::result::Result<DestinationJobResult, String> {
         self.config.validate()?;
+        let total_bytes = self.photos.iter().filter(|p| p.in_library()).map(|p| p.file_size).sum();
+        let total_files = self.photos.iter().filter(|p| p.in_library()).count() as u64;
+        progress(DestinationProgress { total_bytes, total_files, ..Default::default() });
         let mut record = self.record.clone();
         record.config = self.config.clone();
         record.album_id = self.album_id.clone();
@@ -404,6 +425,7 @@ impl DestinationJob {
                 edit_sha256: bound.edit_sha256.clone(),
             });
             bounds.push(bound);
+            progress(DestinationProgress { completed_bytes: total, total_bytes, files: bounds.len() as u64, total_files });
         }
 
         let parent = head.as_ref().map(|h| h.token.clone());
