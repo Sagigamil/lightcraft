@@ -31,6 +31,17 @@ struct ImportResult {
     album: Option<u64>,
 }
 
+/// Upload rate for the progress strip.
+fn speed_text(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1_000_000.0 {
+        format!("{:.1} MB/s", bytes_per_sec / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000.0 {
+        format!("{:.0} KB/s", bytes_per_sec / 1_000.0)
+    } else {
+        "0 KB/s".into()
+    }
+}
+
 /// What the next album-destination folder pick is for.
 enum DestinationPick {
     Sync(u64),
@@ -95,6 +106,10 @@ struct App {
     sync_progress: Option<Arc<SyncProgress>>,
     /// Albums waiting for the sequential "Sync all" pass.
     sync_queue: VecDeque<u64>,
+    /// Upload-rate sample: bytes at `speed_at`, smoothed bytes/second.
+    speed_bytes: u64,
+    speed_at: Instant,
+    speed: f64,
     /// Last catalog revision seen by the auto-sync debounce.
     auto_rev: u64,
     /// When the idle debounce expires; `None` means nothing to sync.
@@ -446,6 +461,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 sync_album: None,
                 sync_progress: None,
                 sync_queue: VecDeque::new(),
+                speed_bytes: 0,
+                speed_at: Instant::now(),
+                speed: 0.0,
                 auto_rev: 0,
                 auto_at: None,
                 destination_pick: None,
@@ -674,6 +692,10 @@ impl App {
             }
         };
         let io = self.inner.session.destination_io.clone().ok_or("Destination storage is unavailable")?;
+        lightcraft_ugreen::reset_upload_bytes();
+        self.speed_bytes = 0;
+        self.speed_at = Instant::now();
+        self.speed = 0.0;
         let progress = Arc::new(SyncProgress::default());
         let worker_progress = progress.clone();
         let (tx, rx) = channel();
@@ -793,6 +815,20 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
+        if self.sync_rx.is_some() {
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.speed_at).as_secs_f64();
+            if elapsed >= 1.0 {
+                let total = lightcraft_ugreen::upload_bytes();
+                let delta = total.saturating_sub(self.speed_bytes);
+                let instant = delta as f64 / elapsed;
+                self.speed = if self.speed <= 0.0 { instant } else { self.speed * 0.4 + instant * 0.6 };
+                self.speed_bytes = total;
+                self.speed_at = now;
+            }
+        } else {
+            self.speed = 0.0;
+        }
         #[cfg(debug_assertions)]
         if let Some(library) = self.inner.session.library.as_ref() {
             let dir = library.dir.clone();
@@ -839,6 +875,11 @@ impl App {
                     None => "not connected".into(),
                 };
                 let _ = std::fs::write(dir.join("dest-ls.txt"), text);
+            }
+            let speed = dir.join("speed-now");
+            if speed.exists() {
+                let _ = std::fs::remove_file(&speed);
+                let _ = std::fs::write(dir.join("speed.txt"), format!("{} bytes/s -> {}", self.speed, speed_text(self.speed)));
             }
         }
         // Worker results: connect and sync never touch the UI thread while the network runs.
@@ -1195,6 +1236,9 @@ impl eframe::App for App {
                     ui.label(format!("{label} - {files} file(s), {completed} / {total} bytes"));
                     let progress = if total == 0 { 0.0 } else { completed as f32 / total as f32 };
                     ui.add(egui::ProgressBar::new(progress).desired_width(140.0).show_percentage());
+                    if live {
+                        ui.label(format!("↑ {}", speed_text(self.speed)));
+                    }
                     if status.error.is_some() {
                         retry = true;
                     }

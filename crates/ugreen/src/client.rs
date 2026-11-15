@@ -1,6 +1,7 @@
 //! UGOS Pro / UGREENlink client. HTTPS requests go through `ureq` (rustls), which streams large
 //! upload bodies the way the official clients do; no credentials are kept after login unless the
 //! caller explicitly stores the returned `Session`.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use lightcraft_fetch::http::{self, Url};
@@ -8,6 +9,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::crypto;
+
+/// Bytes accepted by the NAS during upload slices in this process (for a live speed readout).
+static UPLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes uploaded since the last [`reset_upload_bytes`].
+pub fn upload_bytes() -> u64 {
+    UPLOADED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Start a new upload measurement window.
+pub fn reset_upload_bytes() {
+    UPLOADED_BYTES.store(0, Ordering::Relaxed);
+}
 
 /// Most JSON accepted from one API response.
 const MAX_JSON: u64 = 16 * 1024 * 1024;
@@ -398,6 +412,7 @@ impl Client {
             ];
             match self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUploadV2", None, true, Some(chunk), &headers) {
                 Ok(_) => {
+                    UPLOADED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                     offset = end;
                     attempt = 0;
                     if offset >= bytes.len() {

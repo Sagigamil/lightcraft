@@ -154,6 +154,9 @@ The manifest now requests `android.permission.INTERNET`.
   the tablet this measured 0.17 MiB/s with one worker vs 0.44 MiB/s with four.
   Destination photo IDs derive from the album UUID and catalog photo id, so a
   retry after a failed publish reuses the already-uploaded originals and edits.
+- The Android sync strip shows a live upload rate (`↑ MB/s`) next to the progress
+  bar. It measures successful 1 MiB slices, so it falls to 0 while the readback
+  SHA-256 verification is downloading the files.
 - The Android destination readback path is capped at 512 MiB per stream (the
   same materialization cap as source reads); a larger video cannot sync yet.
 - An interrupted write leaves a partial object at an immutable path; the next

@@ -16,4 +16,4 @@
 pub mod client;
 pub mod crypto;
 
-pub use client::{Client, Entry, Error, Login, Session, TrustInfo};
+pub use client::{Client, Entry, Error, Login, Session, TrustInfo, reset_upload_bytes, upload_bytes};

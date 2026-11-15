@@ -336,10 +336,6 @@ fn join(base: &str, relative: &str) -> String {
     }
 }
 
-fn io(error: Error) -> DestError {
-    DestError::Io(std::io::Error::other(error.to_string()))
-}
-
 fn io_at(what: &str, error: Error) -> DestError {
     DestError::Io(std::io::Error::other(format!("{what}: {error}")))
 }
