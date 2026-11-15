@@ -155,7 +155,10 @@ impl Client {
         let cancel = AtomicBool::new(false);
         let limits = Limits { connect: Duration::from_secs(15), stall: Duration::from_secs(30), cancel: &cancel };
         let body = serde_json::to_vec(&json!({ "alias": alias.trim() }))?;
-        let mut response = http::post(&url, &json_headers(), &body, &limits).map_err(Error::Http)?;
+        let mut headers = json_headers();
+        // The official UGREENlink page sends its language with the lookup.
+        headers.push(("lang", "en-US".into()));
+        let mut response = http::post(&url, &headers, &body, &limits).map_err(Error::Http)?;
         let bytes = read_body(&mut response, MAX_JSON, &limits)?;
         let envelope: Envelope<Value> = serde_json::from_slice(&bytes)?;
         let data = match envelope_data(envelope, "UGREENlink lookup") {
