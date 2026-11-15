@@ -53,6 +53,7 @@ struct UgreenUi {
     roots: Vec<lightcraft_ugreen::Entry>,
     status: String,
     error: Option<String>,
+    auto_sync: bool,
 }
 
 struct App {
@@ -63,6 +64,10 @@ struct App {
     connect_rx: Option<Receiver<Result<super::ugreen::Connect, String>>>,
     sync_rx: Option<Receiver<SyncOutcome>>,
     sync_album: Option<u64>,
+    /// Last catalog revision seen by the auto-sync debounce.
+    auto_rev: u64,
+    /// When the idle debounce expires; `None` means nothing to sync.
+    auto_at: Option<Instant>,
     destination_pick: Option<DestinationPick>,
     /// Albums found by `destination.discover`, offered in a small window.
     destination_albums: Vec<Value>,
@@ -387,6 +392,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             let ugreen_ui = UgreenUi {
                 alias: ugreen.alias().unwrap_or_default(),
                 status: if ugreen.is_connected() { "Connected".into() } else { "Not connected".into() },
+                auto_sync: true,
                 ..Default::default()
             };
             Ok(Box::new(App {
@@ -397,6 +403,8 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 connect_rx: None,
                 sync_rx: None,
                 sync_album: None,
+                auto_rev: 0,
+                auto_at: None,
                 destination_pick: None,
                 destination_albums: Vec::new(),
                 destination_root: None,
@@ -584,6 +592,15 @@ impl App {
         let path = format!("{}/{}", base.trim_end_matches('/'), lightcraft_engine::destinations::safe_folder_name(&name));
         self.ugreen_ui.folder = base;
         self.inner.run("destination.configure", json!({"id": id, "kind": "ugreenLink", "root": connection.alias, "path": path, "name": name}))?;
+        self.start_sync_job(id, &name)
+    }
+
+    /// Start the detached job for an already configured destination. Used by the manual button
+    /// and by the automatic debounce.
+    fn start_sync_job(&mut self, id: u64, name: &str) -> Result<(), String> {
+        if self.sync_rx.is_some() {
+            return Err("A destination sync is already running".into());
+        }
         let job = self.inner.session.destination_job(lightcraft_catalog::AlbumId(id)).map_err(|e| e.to_string())?;
         let io = self.inner.session.destination_io.clone().ok_or("Destination storage is unavailable")?;
         let (tx, rx) = channel();
@@ -637,6 +654,45 @@ impl App {
                 Err(e) => {
                     self.inner.session.destination_fail(lightcraft_catalog::AlbumId(outcome.album), e.clone());
                     self.inner.toast_error(ctx, e);
+                }
+            }
+        }
+        // Automatic sync: coalesce edits/imports for a few seconds, then sync one stale album.
+        // Offline/error/conflict albums are left for the user, not retried in a loop.
+        if self.ugreen_ui.auto_sync
+            && self.sync_rx.is_none()
+            && self.connect_rx.is_none()
+            && self.ugreen.is_connected()
+            && self.inner.session.interaction.is_none()
+        {
+            let now = Instant::now();
+            let revision = self.inner.session.catalog.revision;
+            if revision != self.auto_rev {
+                self.auto_rev = revision;
+                self.auto_at = Some(now + Duration::from_secs(5));
+            }
+            if self.auto_at.is_some_and(|at| now >= at) {
+                let current = match self.inner.session.source {
+                    lightcraft_engine::LibrarySource::Album(id) => Some(id),
+                    _ => None,
+                };
+                let mut candidate = None;
+                for record in &self.inner.session.destinations.records {
+                    let dot = self.inner.session.destination_dot(record.album);
+                    let stale = dot == Some(lightcraft_catalog::destination::SyncDot::Orange)
+                        || (dot == Some(lightcraft_catalog::destination::SyncDot::Grey) && !record.ledger.started);
+                    if stale && record.ledger.error.is_none() && !record.ledger.conflict {
+                        candidate = Some(record.album);
+                        if Some(record.album) == current {
+                            break;
+                        }
+                    }
+                }
+                if let Some(album) = candidate {
+                    let name = self.inner.session.catalog.album(album).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
+                    if self.start_sync_job(album.0, &name).is_ok() {
+                        self.auto_at = Some(now + Duration::from_secs(5));
+                    }
                 }
             }
         }
@@ -907,6 +963,7 @@ impl eframe::App for App {
                     if ui.button("Disconnect").clicked() {
                         disconnect = true;
                     }
+                    ui.checkbox(&mut self.ugreen_ui.auto_sync, "Sync edits automatically");
                 });
                 ui.separator();
                 ui.label("Shared destination folder (an album folder is created below it):");

@@ -127,6 +127,11 @@ The Android app now has **UGREEN Settings** in its toolbar:
 - Choose the shared destination folder from the discovered roots, then **Sync to
   UGREEN** creates `<folder>/<album name>` on the NAS, configures the album and runs
   the same verified sync.
+- **Sync edits automatically** is on by default in UGREEN Settings. After an edit,
+  rating, flag, metadata change or import, the app waits 5 seconds of quiet, then
+  syncs the stale album on a worker thread. Albums with an error or conflict are
+  not retried in a loop; the dot stays orange until the user reconnects/retries.
+  Metered-network detection is not implemented yet.
 - `Photo.fallback` for those albums is a `ugreen://<alias>/<absolute NAS path>` source;
   the image loader, availability probe, merge and export read it when the SD card is
   gone. This is outside-LAN access through UGREENlink, with no LAN URL or WebDAV.
@@ -137,7 +142,8 @@ The manifest now requests `android.permission.INTERNET`.
 
 - UGREEN connect and sync run on worker threads. The detached `DestinationJob` copies and
   verifies without touching the session; the UI applies the result and persists the fallback
-  ops. A sync already running refuses a second one.
+  ops. A sync already running refuses a second one. Automatic sync uses a 5-second
+  catalog-revision debounce and skips albums whose ledger has an error/conflict.
 - Thumbnails/previews are not uploaded; the gallery uses the local render cache
   and destination originals. No server-side RAW thumbnail extraction yet.
 - The Android destination readback path is capped at 512 MiB per stream (the
