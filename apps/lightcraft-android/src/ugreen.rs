@@ -173,7 +173,7 @@ impl UgreenState {
     pub fn read_uri(&self, uri: &str) -> Result<Vec<u8>, String> {
         let (alias, path) = parse_uri(uri).ok_or("Malformed ugreen:// source")?;
         let connection = self.connection().ok_or("UGREENlink is not connected")?;
-        if !alias.is_empty() && alias != connection.alias {
+        if !alias.is_empty() && !same_destination(alias, &connection.alias) {
             return Err("The photo belongs to another UGREENlink destination".into());
         }
         connection.client.download(&path).map_err(|e| e.to_string())
@@ -182,7 +182,7 @@ impl UgreenState {
     pub fn exists_uri(&self, uri: &str) -> bool {
         let Some((alias, path)) = parse_uri(uri) else { return false };
         let Some(connection) = self.connection() else { return false };
-        if !alias.is_empty() && alias != connection.alias {
+        if !alias.is_empty() && !same_destination(alias, &connection.alias) {
             return false;
         }
         connection.client.exists(&path).unwrap_or(false)
@@ -190,16 +190,19 @@ impl UgreenState {
 
     fn storage(&self, root: &str, path: &str) -> Result<Box<dyn DestinationStorage>, String> {
         let connection = self.connection().ok_or("Connect to UGREENlink first")?;
-        if !root.is_empty() && root != connection.alias {
-            return Err("This album belongs to a different UGREENlink destination".into());
+        if !root.is_empty() && !same_destination(root, &connection.alias) {
+            return Err(format!(
+                "This album is bound to `{root}`, but the app is connected as `{}`. Reconnect with the same UGREENlink ID, or press Sync to UGREEN once to rebind it.",
+                connection.alias
+            ));
         }
         Ok(Box::new(UgreenStorage { client: connection.client, base: path.trim_end_matches('/').to_string(), root_type: connection.root_type }))
     }
 
     fn uri_for(&self, root: &str, path: &str, relative: &str) -> Result<String, String> {
         let connection = self.connection().ok_or("Connect to UGREENlink first")?;
-        if !root.is_empty() && root != connection.alias {
-            return Err("This album belongs to a different UGREENlink destination".into());
+        if !root.is_empty() && !same_destination(root, &connection.alias) {
+            return Err(format!("This album is bound to `{root}`, but the app is connected as `{}`.", connection.alias));
         }
         let full = join(path, relative);
         Ok(format!("ugreen://{}{}", connection.alias, if full.starts_with('/') { full } else { format!("/{full}") }))
@@ -208,8 +211,18 @@ impl UgreenState {
 
 fn logical_alias(target: &str) -> String {
     let stripped = target.trim().trim_start_matches("https://").trim_start_matches("http://");
-    let alias: String = stripped.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
+    let alias: String = stripped
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+        .collect::<String>()
+        .to_ascii_lowercase();
     if alias.is_empty() { "ugreen".into() } else { alias }
+}
+
+/// UGREENlink IDs are case-insensitive; a record saved as `gamilNAS` must still match a later
+/// connection entered as `gamilnas`.
+fn same_destination(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 fn parse_uri(uri: &str) -> Option<(&str, String)> {
