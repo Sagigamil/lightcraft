@@ -116,7 +116,21 @@ fn run() -> Result<(), Error> {
     }
     println!("session check: ok");
 
-    let entries = client.list_dir(&folder, root_type)?;
+    println!("listing {folder} (root_type {root_type})");
+    let entries = match client.list_dir(&folder, root_type) {
+        Ok(entries) => entries,
+        Err(error) => {
+            println!("list failed: {error}");
+            // Show the roots the account can actually see, without inventing a fallback folder.
+            for kind in [3u32, 4u32] {
+                if let Ok(roots) = client.list_dir("/", kind) {
+                    let names: Vec<&str> = roots.iter().map(|e| e.name.as_str()).collect();
+                    println!("root_type {kind} at /: {names:?}");
+                }
+            }
+            return Err(error);
+        }
+    };
     println!("list {folder}: {} entries", entries.len());
     for entry in entries.iter().take(5) {
         println!("  {} {} ({} bytes)", if entry.is_dir { "dir " } else { "file" }, entry.name, entry.size);
