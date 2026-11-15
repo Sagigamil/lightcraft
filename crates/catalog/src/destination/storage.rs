@@ -14,6 +14,11 @@ pub trait DestinationStorage: Send + Sync {
     fn list(&self, path: &str) -> Result<Vec<String>>;
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>>;
     fn write_new(&mut self, path: &str, source: &mut dyn Read) -> Result<()>;
+    /// Create any fixed directories this backend needs before parallel writers start. Doing this
+    /// once avoids two workers racing to create the same folder (UGOS answers 1327).
+    fn prepare(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Remove an object this library wrote and found corrupt/partial, so a retry can replace it.
     /// Backends that cannot delete refuse, and the sync reports the blocked object instead.
     fn remove(&mut self, _path: &str) -> Result<()> {

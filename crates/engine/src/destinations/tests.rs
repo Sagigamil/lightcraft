@@ -15,6 +15,17 @@ struct Memory {
     uris: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 }
 
+#[test]
+fn stable_photo_ids_are_unique_per_album_and_photo() {
+    let a = stable_photo_id("album-a", PhotoId(1));
+    assert_eq!(a, stable_photo_id("album-a", PhotoId(1)));
+    assert_ne!(a, stable_photo_id("album-a", PhotoId(2)));
+    assert_ne!(a, stable_photo_id("album-b", PhotoId(1)));
+    assert_eq!(a.len(), 36);
+    assert_eq!(a.matches('-').count(), 4);
+    assert!(a.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+}
+
 impl Memory {
     fn put_source(&self, path: &str, bytes: &[u8]) {
         self.sources.lock().unwrap().insert(path.into(), bytes.to_vec());

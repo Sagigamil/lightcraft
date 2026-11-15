@@ -311,11 +311,15 @@ impl Client {
         Ok(false)
     }
 
-    /// Create a folder (and its parents when `recursive`).
+    /// Create a folder (and its parents when `recursive`). A concurrent worker creating the same
+    /// parent is success, not an error (UGOS answers 1327).
     pub fn mkdir(&self, path: &str, recursive: bool) -> Result<(), Error> {
         let body = serde_json::to_vec(&json!({ "path": path, "no_recursive_creation": !recursive }))?;
-        self.api::<Value>("POST", "/ugreen/v2/filemgr/createFolder", None, true, Some(&body), &json_headers())?;
-        Ok(())
+        match self.api::<Value>("POST", "/ugreen/v2/filemgr/createFolder", None, true, Some(&body), &json_headers()) {
+            Ok(_) => Ok(()),
+            Err(Error::Api { code: 1327, .. }) if recursive => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Three-step upload: pre-upload metadata, temp-info confirmation, then the raw bytes.
@@ -326,6 +330,12 @@ impl Client {
     /// [`Client::upload`] reporting 1 before pre-upload, 2 after it, 3 after temp info,
     /// 4 before the data, 5 after it.
     pub fn upload_with_progress(&self, path: &str, bytes: &[u8], progress: &dyn Fn(u8)) -> Result<(), Error> {
+        self.upload_sliced(path, bytes, progress, 1024 * 1024)
+    }
+
+    /// [`Client::upload_with_progress`] with an explicit slice size (used by the benchmark).
+    pub fn upload_sliced(&self, path: &str, bytes: &[u8], progress: &dyn Fn(u8), slice: usize) -> Result<(), Error> {
+        let slice = slice.clamp(64 * 1024, 8 * 1024 * 1024);
         let (dir, filename) = split_path(path)?;
         // A fresh id per attempt, like the official client: a temp file left by an interrupted
         // slice can be corrupt, so resuming the same id forever would keep failing on it.
@@ -364,11 +374,10 @@ impl Client {
         // 1 MiB slices with `begin_size` at the offset already on the NAS and `current_size` at
         // the slice length. A failed slice is retried; the NAS reports the confirmed offset, so a
         // lost response does not corrupt the object.
-        const SLICE: usize = 1024 * 1024;
         let mut attempt = 0u32;
         progress(4);
         loop {
-            let end = (offset + SLICE).min(bytes.len());
+            let end = (offset + slice).min(bytes.len());
             let chunk = bytes.get(offset..end).ok_or_else(|| Error::Other("upload slice out of range".into()))?;
             // Same key order as the official client's `ug-param`; UGOS' upload handler is strict
             // enough that a reordered object has been seen to fail mid-transfer.
@@ -721,4 +730,3 @@ mod tests {
         assert_eq!(client.url("/x", Some("a=1")).unwrap().path, "/x?a=1");
     }
 }
-

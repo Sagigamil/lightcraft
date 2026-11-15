@@ -150,6 +150,10 @@ The manifest now requests `android.permission.INTERNET`.
   `current_size` resume fields. The relay closes a single request that grows past
   roughly 1–1.5 MiB from a slow uplink; a 19.6 MB RW2 syncs and verifies in about
   2–3 minutes on the tablet.
+- Different photos upload four at a time; slices within one photo stay ordered. On
+  the tablet this measured 0.17 MiB/s with one worker vs 0.44 MiB/s with four.
+  Destination photo IDs derive from the album UUID and catalog photo id, so a
+  retry after a failed publish reuses the already-uploaded originals and edits.
 - The Android destination readback path is capped at 512 MiB per stream (the
   same materialization cap as source reads); a larger video cannot sync yet.
 - An interrupted write leaves a partial object at an immutable path; the next

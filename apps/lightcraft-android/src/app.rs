@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, TryRecvError, channel},
     },
     time::{Duration, Instant},
@@ -710,6 +710,84 @@ impl App {
         }
     }
 
+    /// Debug-only throughput benchmark: four 2 MiB files, 1/2 MiB slices, 1/4 workers.
+    #[cfg(debug_assertions)]
+    fn run_upload_bench(&mut self) {
+        let Some(connection) = self.ugreen.connection() else { return };
+        let Some(library) = self.inner.session.library.as_ref() else { return };
+        let log = library.dir.join("upload-bench.txt");
+        let client = connection.client.clone();
+        std::thread::Builder::new()
+            .name("upload-bench".into())
+            .spawn(move || {
+                let base = "/volume1/LightCraft/bench";
+                if let Err(e) = client.mkdir(base, true) {
+                    let _ = std::fs::write(&log, format!("mkdir: {e}\n"));
+                    return;
+                }
+                let files: Vec<Vec<u8>> = (0..4)
+                    .map(|i| {
+                        let mut data = vec![0u8; 2 << 20];
+                        for (j, byte) in data.iter_mut().enumerate() {
+                            *byte = j.wrapping_add(i * 7919).to_le_bytes()[0];
+                        }
+                        data
+                    })
+                    .collect();
+                let mut report = String::new();
+                for (workers, slice) in [(1usize, 1 << 20), (1, 2 << 20), (4, 1 << 20), (4, 2 << 20)] {
+                    let names: Vec<String> = (0..files.len()).map(|i| format!("{base}/bench-{workers}w-{}k-{i}.bin", slice >> 10)).collect();
+                    let started = Instant::now();
+                    let mut error = None;
+                    if workers == 1 {
+                        for (name, data) in names.iter().zip(&files) {
+                            if let Err(e) = client.upload_sliced(name, data, &|_| {}, slice) {
+                                error = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    } else {
+                        let next = AtomicUsize::new(0);
+                        let failure = std::sync::Mutex::new(None);
+                        std::thread::scope(|scope| {
+                            for _ in 0..workers {
+                                scope.spawn(|| {
+                                    loop {
+                                        let i = next.fetch_add(1, Ordering::Relaxed);
+                                        if i >= files.len() {
+                                            break;
+                                        }
+                                        if let Err(e) = client.upload_sliced(&names[i], &files[i], &|_| {}, slice) {
+                                            if let Ok(mut slot) = failure.lock()
+                                                && slot.is_none()
+                                            {
+                                                *slot = Some(e.to_string());
+                                            }
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        error = failure.into_inner().ok().flatten();
+                    }
+                    let seconds = started.elapsed().as_secs_f64();
+                    let bytes = files.len() * files[0].len();
+                    report.push_str(&format!(
+                        "workers={workers} slice={}KiB bytes={bytes} secs={seconds:.1} MiB/s={:.2} {}\n",
+                        slice >> 10,
+                        bytes as f64 / (1024.0 * 1024.0) / seconds.max(0.001),
+                        error.as_deref().unwrap_or("ok")
+                    ));
+                    for name in &names {
+                        let _ = client.trash(name);
+                    }
+                }
+                let _ = std::fs::write(&log, report);
+            })
+            .ok();
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if self.last_poll.elapsed() < Duration::from_millis(100) {
             return;
@@ -739,6 +817,28 @@ impl App {
                 {
                     let _ = std::fs::write(error_path, e);
                 }
+            }
+            let bench = dir.join("upload-bench");
+            if bench.exists() {
+                let _ = std::fs::remove_file(&bench);
+                self.run_upload_bench();
+            }
+            let ls = dir.join("dest-ls-now");
+            if ls.exists() {
+                let path = std::fs::read_to_string(&ls).unwrap_or_default().trim().to_string();
+                let _ = std::fs::remove_file(&ls);
+                let text = match self.ugreen.connection() {
+                    Some(connection) => match connection.client.list_dir(&path, 3) {
+                        Ok(entries) => entries
+                            .into_iter()
+                            .map(|e| format!("{} {} {}", if e.is_dir { "d" } else { "f" }, e.size, e.name))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(e) => format!("error {e}"),
+                    },
+                    None => "not connected".into(),
+                };
+                let _ = std::fs::write(dir.join("dest-ls.txt"), text);
             }
         }
         // Worker results: connect and sync never touch the UI thread while the network runs.

@@ -274,46 +274,55 @@ impl UgreenStorage {
         join(&self.base, path)
     }
     fn exists(&self, path: &str) -> Result<bool, DestError> {
-        self.client.exists(&self.full(path)).map_err(io)
+        self.client.exists(&self.full(path)).map_err(|e| io_at("exists", e))
     }
 }
 
 impl DestinationStorage for UgreenStorage {
+    fn prepare(&mut self) -> Result<(), DestError> {
+        for dir in ["originals", "edits"] {
+            let full = self.full(dir);
+            if !self.client.exists(&full).map_err(|e| io_at("prepare exists", e))? {
+                self.client.mkdir(&full, true).map_err(|e| io_at("prepare mkdir", e))?;
+            }
+        }
+        Ok(())
+    }
     fn list(&self, path: &str) -> Result<Vec<String>, DestError> {
         if !self.exists(path)? {
             return Ok(Vec::new());
         }
-        let entries = self.client.list_dir(&self.full(path), self.root_type).map_err(io)?;
+        let entries = self.client.list_dir(&self.full(path), self.root_type).map_err(|e| io_at("list", e))?;
         Ok(entries.into_iter().map(|e| e.name).collect())
     }
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, DestError> {
         if !self.exists(path)? {
             return Err(DestError::Missing(path.into()));
         }
-        let bytes = self.client.download(&self.full(path)).map_err(io)?;
+        let bytes = self.client.download(&self.full(path)).map_err(|e| io_at("read", e))?;
         Ok(Box::new(Cursor::new(bytes)))
     }
     fn write_new(&mut self, path: &str, source: &mut dyn Read) -> Result<(), DestError> {
         let full = self.full(path);
-        if self.client.exists(&full).map_err(io)? {
+        if self.client.exists(&full).map_err(|e| io_at("write exists", e))? {
             return Err(DestError::Conflict(format!("{path} exists")));
         }
         if let Some(parent) = full.rsplit_once('/').map(|(dir, _)| dir)
             && !parent.is_empty()
             && parent != "/"
-            && !self.client.exists(parent).map_err(io)?
+            && !self.client.exists(parent).map_err(|e| io_at("write parent", e))?
         {
-            self.client.mkdir(parent, true).map_err(io)?;
+            self.client.mkdir(parent, true).map_err(|e| io_at("mkdir", e))?;
         }
         let mut bytes = Vec::new();
         source.read_to_end(&mut bytes)?;
-        self.client.upload(&full, &bytes).map_err(io)
+        self.client.upload(&full, &bytes).map_err(|e| io_at("upload", e))
     }
     fn remove(&mut self, path: &str) -> Result<(), DestError> {
         if !self.exists(path)? {
             return Err(DestError::Missing(path.into()));
         }
-        self.client.trash(&self.full(path)).map_err(io)
+        self.client.trash(&self.full(path)).map_err(|e| io_at("remove", e))
     }
 }
 
@@ -329,6 +338,10 @@ fn join(base: &str, relative: &str) -> String {
 
 fn io(error: Error) -> DestError {
     DestError::Io(std::io::Error::other(error.to_string()))
+}
+
+fn io_at(what: &str, error: Error) -> DestError {
+    DestError::Io(std::io::Error::other(format!("{what}: {error}")))
 }
 
 /// Android's destination host: local SAF folders and UGREENlink.
