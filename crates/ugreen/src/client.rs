@@ -1,9 +1,9 @@
-//! UGOS Pro / UGREENlink client. One HTTPS request per connection; no credentials are kept
-//! after login unless the caller explicitly stores the returned `Session`.
-use std::sync::atomic::AtomicBool;
+//! UGOS Pro / UGREENlink client. HTTPS requests go through `ureq` (rustls), which streams large
+//! upload bodies the way the official clients do; no credentials are kept after login unless the
+//! caller explicitly stores the returned `Session`.
 use std::time::Duration;
 
-use lightcraft_fetch::http::{self, Limits, Url};
+use lightcraft_fetch::http::{self, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -127,11 +127,9 @@ struct DownloadToken {
 
 pub struct Client {
     base: Url,
+    agent: ureq::Agent,
     session: Option<Session>,
     trust: TrustInfo,
-    cancel: AtomicBool,
-    connect: Duration,
-    stall: Duration,
 }
 
 impl Client {
@@ -139,27 +137,41 @@ impl Client {
     pub fn new(base_url: &str) -> Result<Self, Error> {
         let trimmed = base_url.trim();
         let normalized = if trimmed.contains("://") { trimmed.to_string() } else { format!("https://{trimmed}") };
-        Ok(Self {
-            base: Url::parse(&normalized).map_err(Error::Http)?,
-            session: None,
-            trust: TrustInfo::default(),
-            cancel: AtomicBool::new(false),
-            connect: Duration::from_secs(15),
-            stall: Duration::from_secs(30),
-        })
+        // ureq/rustls sends large bodies the way OpenSSL does; the hand-rolled fetch writer was
+        // reset by the UGREENlink relay above a few hundred KiB.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(600)))
+            .timeout_per_read(Some(Duration::from_secs(300)))
+            .timeout_per_write(Some(Duration::from_secs(300)))
+            .http_status_as_error(false)
+            // One request per connection: a relay can close an idle keep-alive socket between
+            // calls, and a POST cannot be retried safely.
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
+            .build()
+            .into();
+        Ok(Self { base: Url::parse(&normalized).map_err(Error::Http)?, agent, session: None, trust: TrustInfo::default() })
     }
 
     /// Resolve a UGREENlink alias with the public relay lookup. The result is a base URL.
     pub fn resolve_alias(alias: &str) -> Result<String, Error> {
-        let url = Url::parse("https://api.ugnas.com/api/p2p/v2/ta/nodeInfo/byAlias").map_err(Error::Http)?;
-        let cancel = AtomicBool::new(false);
-        let limits = Limits { connect: Duration::from_secs(15), stall: Duration::from_secs(30), cancel: &cancel };
+        let url = "https://api.ugnas.com/api/p2p/v2/ta/nodeInfo/byAlias";
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .build()
+            .into();
         let body = serde_json::to_vec(&json!({ "alias": alias.trim() }))?;
-        let mut headers = json_headers();
+        let mut request = agent.post(url).header("Content-Type", "application/json");
         // The official UGREENlink page sends its language with the lookup.
-        headers.push(("lang", "en-US".into()));
-        let mut response = http::post(&url, &headers, &body, &limits).map_err(Error::Http)?;
-        let bytes = read_body(&mut response, MAX_JSON, &limits)?;
+        request = request.header("lang", "en-US");
+        let mut response = request.send(&body).map_err(|e| Error::Other(e.to_string()))?;
+        if !(200..300).contains(&response.status().as_u16()) {
+            return Err(Error::Other(format!("HTTP {} from the UGREENlink lookup", response.status())));
+        }
+        let bytes = response.body_mut().with_config().limit(MAX_JSON).read_to_vec().map_err(|e| Error::Other(e.to_string()))?;
         let envelope: Envelope<Value> = serde_json::from_slice(&bytes)?;
         let data = match envelope_data(envelope, "UGREENlink lookup") {
             Ok(data) => data,
@@ -308,17 +320,25 @@ impl Client {
 
     /// Three-step upload: pre-upload metadata, temp-info confirmation, then the raw bytes.
     pub fn upload(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.upload_with_progress(path, bytes, &|_| {})
+    }
+
+    /// [`Client::upload`] reporting 1 before pre-upload, 2 after it, 3 after temp info,
+    /// 4 before the data, 5 after it.
+    pub fn upload_with_progress(&self, path: &str, bytes: &[u8], progress: &dyn Fn(u8)) -> Result<(), Error> {
         let (dir, filename) = split_path(path)?;
+        // A fresh id per attempt, like the official client: a temp file left by an interrupted
+        // slice can be corrupt, so resuming the same id forever would keep failing on it.
         let uuid = format!("{}_1_{}", uuid::Uuid::new_v4(), crypto::md5_hex(bytes));
         let change_time =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0);
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| u64::try_from(d.as_secs()).unwrap_or(u64::MAX)).unwrap_or(0);
         let boundary = format!("----LightCraft{}", uuid::Uuid::new_v4());
         let multipart = multipart_body(
             &boundary,
             &[
                 ("uuid", uuid.as_str()),
                 ("dir", dir),
-                ("action_type", "0"),
+                ("action_type", "1"),
                 ("size", &bytes.len().to_string()),
                 ("begin_size", "0"),
                 ("current_size", "0"),
@@ -331,36 +351,74 @@ impl Client {
         );
         // Not `json_headers`: two Content-Type headers make UGOS parse the multipart body as JSON.
         let headers = vec![("Content-Type", format!("multipart/form-data; boundary={boundary}"))];
+        progress(1);
         self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUpload", None, true, Some(&multipart), &headers)
             .map_err(|e| Error::Other(format!("upload pre-upload: {e}")))?;
+        progress(2);
 
-        let query = format!(
-            "dir={}&uuid={}&filename={}&action_type=0&size={}",
-            crypto::query_escape(dir),
-            crypto::query_escape(&uuid),
-            crypto::query_escape(filename),
-            bytes.len()
-        );
-        self.api::<Value>("GET", "/ugreen/v1/filemgr/getUpdateTmpInfo", Some(&query), true, None, &[])
-            .map_err(|e| Error::Other(format!("upload temp info: {e}")))?;
+        let mut offset = self.uploaded_bytes(dir, &uuid, bytes.len()).map(|done| usize::try_from(done).unwrap_or(0)).unwrap_or(0).min(bytes.len());
+        progress(3);
 
-        let params = json!({
-            "uuid": uuid,
-            "file_name": crypto::query_escape(filename),
-            "action_type": 0,
-            "size": bytes.len(),
-            "current_size": bytes.len(),
-            "resume": true,
-            "dir": crypto::query_escape(dir),
-            "change_time": change_time,
-            "is_live_photo": false,
-            "first_request": false,
-            "begin_size": 0
-        });
-        let headers = vec![("Content-Type", "application/octet-stream".to_string()), ("ug-param", serde_json::to_string(&params)?)];
-        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUploadV2", Some(""), true, Some(bytes), &headers)
-            .map_err(|e| Error::Other(format!("upload data: {e}")))?;
+        // The UGREENlink relay closes a single upload request that runs past its buffer
+        // (roughly 1–1.5 MiB from the tablet's uplink). The UGOS protocol is resumable: send
+        // 1 MiB slices with `begin_size` at the offset already on the NAS and `current_size` at
+        // the slice length. A failed slice is retried; the NAS reports the confirmed offset, so a
+        // lost response does not corrupt the object.
+        const SLICE: usize = 1024 * 1024;
+        let mut attempt = 0u32;
+        progress(4);
+        loop {
+            let end = (offset + SLICE).min(bytes.len());
+            let chunk = bytes.get(offset..end).ok_or_else(|| Error::Other("upload slice out of range".into()))?;
+            // Same key order as the official client's `ug-param`; UGOS' upload handler is strict
+            // enough that a reordered object has been seen to fail mid-transfer.
+            let ug_param = format!(
+                "{{\"uuid\":{},\"file_name\":{},\"action_type\":1,\"size\":{},\"current_size\":{},\"resume\":true,\"dir\":{},\"change_time\":{},\"is_live_photo\":false,\"first_request\":false,\"begin_size\":{}}}",
+                serde_json::to_string(&uuid)?,
+                serde_json::to_string(filename)?,
+                bytes.len(),
+                chunk.len(),
+                serde_json::to_string(dir)?,
+                change_time,
+                offset
+            );
+            let headers = vec![
+                ("Content-Type", "application/octet-stream".to_string()),
+                ("Content-Disposition", format!("attachment; filename=\"{}\"", filename.replace('"', "%22"))),
+                ("ug-param", ug_param),
+            ];
+            match self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUploadV2", None, true, Some(chunk), &headers) {
+                Ok(_) => {
+                    offset = end;
+                    attempt = 0;
+                    if offset >= bytes.len() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    attempt = attempt.saturating_add(1);
+                    if attempt > 8 {
+                        return Err(Error::Other(format!("upload data at {offset} after {attempt} tries: {e}")));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis((250u64 << attempt.min(5)).min(8000)));
+                    if let Some(done) = self.uploaded_bytes(dir, &uuid, bytes.len())
+                        && done > offset as u64
+                        && done <= bytes.len() as u64
+                    {
+                        offset = done as usize;
+                    }
+                }
+            }
+        }
+        progress(5);
         Ok(())
+    }
+
+    /// How many bytes of a resumable upload the NAS already holds (0 when unknown).
+    fn uploaded_bytes(&self, dir: &str, uuid: &str, size: usize) -> Option<u64> {
+        let query = format!("dir={}&uuid={}&size={size}", crypto::query_escape(dir), crypto::query_escape(uuid));
+        let info: Value = self.api("GET", "/ugreen/v1/filemgr/getUpdateTmpInfo", Some(&query), true, None, &[]).ok()?;
+        info.get("completed_size").or_else(|| info.get("result")).and_then(Value::as_u64)
     }
 
     /// Permission detection + download token + the file bytes.
@@ -370,9 +428,24 @@ impl Client {
 
     pub fn download_limited(&self, path: &str, max: u64) -> Result<Vec<u8>, Error> {
         let body = serde_json::to_vec(&json!({ "paths": [path], "type": 4, "intranet_share_id": 0 }))?;
-        self.api::<Value>("POST", "/ugreen/v1/filemgr/detectionPermissions", None, true, Some(&body), &json_headers())?;
-        let query = format!("paths={}&intranet_share_id=0&coding=true", crypto::query_escape(path));
-        let token: DownloadToken = self.api("GET", "/ugreen/v2/filemgr/getDownloadToken", Some(&query), true, None, &[])?;
+        let _ = self.api::<Value>("POST", "/ugreen/v1/filemgr/detectionPermissions", None, true, Some(&body), &json_headers());
+        let mut request = self
+            .agent
+            .get(self.url("/ugreen/v2/filemgr/getDownloadToken", None)?.display())
+            .query("paths", path)
+            .query("intranet_share_id", "0")
+            .query("coding", "true");
+        for (k, v) in self.auth_headers()? {
+            request = request.header(k, v);
+        }
+        let mut response = request.call().map_err(|e| Error::Other(e.to_string()))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(Error::Other(format!("HTTP {status} from the download token")));
+        }
+        let bytes = response.body_mut().with_config().limit(MAX_JSON).read_to_vec().map_err(|e| Error::Other(e.to_string()))?;
+        let envelope: Envelope<DownloadToken> = serde_json::from_slice(&bytes)?;
+        let token: DownloadToken = envelope_data(envelope, "download token")?;
         if token.dl_url.is_empty() {
             return Err(Error::Other("the download token response had no dl_url".into()));
         }
@@ -381,11 +454,17 @@ impl Client {
         } else {
             self.base.join(&token.dl_url).map_err(Error::Http)?
         };
-        let mut headers = self.auth_headers()?;
-        headers.push(("Referer", url.display()));
-        let limits = self.limits();
-        let mut response = http::get(&url, &headers, &limits).map_err(Error::Http)?;
-        read_body(&mut response, max, &limits)
+        let url = Self::full_url(&url);
+        let mut request = self.agent.get(&url).header("Referer", &url);
+        for (k, v) in self.auth_headers()? {
+            request = request.header(k, v);
+        }
+        let mut response = request.call().map_err(|e| Error::Other(e.to_string()))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(Error::Other(format!("HTTP {status} from {url}")));
+        }
+        response.body_mut().with_config().limit(max).read_to_vec().map_err(|e| Error::Other(e.to_string()))
     }
 
     /// Soft-delete (UGOS recycle bin).
@@ -393,10 +472,6 @@ impl Client {
         let body = serde_json::to_vec(&json!({ "paths": [path], "forever": false }))?;
         self.api::<Value>("POST", "/ugreen/v2/filemgr/delPaths", None, true, Some(&body), &json_headers())?;
         Ok(())
-    }
-
-    fn limits(&self) -> Limits<'_> {
-        Limits { connect: self.connect, stall: self.stall, cancel: &self.cancel }
     }
 
     fn auth_headers(&self) -> Result<Vec<(&'static str, String)>, Error> {
@@ -414,22 +489,38 @@ impl Client {
         Ok(Url { tls: self.base.tls, host: self.base.host.clone(), port: self.base.port, path: full })
     }
 
+    /// The full URL including the query (`Url::display()` deliberately drops it for Referer use).
+    fn full_url(url: &Url) -> String {
+        let scheme = if url.tls { "https" } else { "http" };
+        let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host.clone() };
+        let port = if (url.tls && url.port == 443) || (!url.tls && url.port == 80) { String::new() } else { format!(":{}", url.port) };
+        format!("{scheme}://{host}{port}{}", url.path)
+    }
+
     fn call(&self, method: &str, path: &str, query: Option<&str>, auth: bool, body: Option<&[u8]>, extra: &[(&str, String)]) -> Result<Reply, Error> {
         let url = self.url(path, query)?;
         let mut headers = if auth { self.auth_headers()? } else { Vec::new() };
         headers.extend(extra.iter().map(|(k, v)| (*k, v.clone())));
-        let limits = self.limits();
         let mut response = if method == "GET" {
-            http::get(&url, &headers, &limits).map_err(Error::Http)?
+            let mut request = self.agent.get(Self::full_url(&url));
+            for (k, v) in headers {
+                request = request.header(k, v);
+            }
+            request.call().map_err(|e| Error::Other(e.to_string()))?
         } else {
             let body = body.ok_or_else(|| Error::Other(format!("{method} needs a body")))?;
-            http::post(&url, &headers, body, &limits).map_err(Error::Http)?
+            let mut request = self.agent.post(Self::full_url(&url));
+            for (k, v) in headers {
+                request = request.header(k, v);
+            }
+            request.send(body).map_err(|e| Error::Other(e.to_string()))?
         };
-        if !(200..300).contains(&response.status) {
-            return Err(Error::Other(format!("HTTP {} from {}", response.status, url.display())));
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(Error::Other(format!("HTTP {status} from {}", Self::full_url(&url))));
         }
-        let rsa_token = response.header("x-rsa-token").map(str::to_string);
-        let body = read_body(&mut response, MAX_JSON, &limits)?;
+        let rsa_token = response.headers().get("x-rsa-token").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let body = response.body_mut().with_config().limit(MAX_JSON).read_to_vec().map_err(|e| Error::Other(e.to_string()))?;
         Ok(Reply { rsa_token, body })
     }
 
@@ -469,24 +560,6 @@ fn envelope_data<T>(envelope: Envelope<T>, context: &str) -> Result<T, Error> {
 
 fn json_headers() -> Vec<(&'static str, String)> {
     vec![("Content-Type", "application/json".into())]
-}
-
-fn read_body(response: &mut http::Response, max: u64, limits: &Limits<'_>) -> Result<Vec<u8>, Error> {
-    let mut body = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = response.read(&mut buf, limits).map_err(Error::Http)?;
-        if n == 0 {
-            break;
-        }
-        let n = u64::try_from(n).map_err(|_| Error::Other("invalid read length".into()))?;
-        if body.len().saturating_add(n as usize) > max as usize {
-            return Err(Error::Other(format!("response exceeds {max} bytes")));
-        }
-        let chunk = buf.get(..n as usize).ok_or_else(|| Error::Other("invalid read buffer".into()))?;
-        body.extend_from_slice(chunk);
-    }
-    Ok(body)
 }
 
 fn split_path(path: &str) -> Result<(&str, &str), Error> {
@@ -648,3 +721,4 @@ mod tests {
         assert_eq!(client.url("/x", Some("a=1")).unwrap().path, "/x?a=1");
     }
 }
+

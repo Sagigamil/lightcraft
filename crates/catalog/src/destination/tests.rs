@@ -99,6 +99,18 @@ fn an_interrupted_bootstrap_is_recovered_as_one_chain() {
 }
 
 #[test]
+fn a_retry_that_still_carries_the_committed_revision_advances_the_head() {
+    let mut d = Memory::default();
+    let m = Manifest::new("Hanoi", "2026-11-15T00:00:00Z");
+    let first = publish(&mut d, &m, None).unwrap();
+    // The local record was not applied after the publish, so the next job still says revision 1.
+    let second = publish(&mut d, &m, Some(&first.token)).unwrap();
+    assert_eq!(second.manifest.revision, 2);
+    let head = read_head(&d).unwrap();
+    assert_eq!(head.manifest.revision, 2);
+}
+
+#[test]
 fn pending_or_failed_work_never_allows_release() {
     let mut ledger = Ledger::default();
     assert_eq!(ledger.dot(), SyncDot::Grey);

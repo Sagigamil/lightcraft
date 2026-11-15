@@ -1,10 +1,11 @@
 //! An unofficial UGOS Pro / UGREENlink client, built from the public behaviour of
 //! [`TsFreddie/ug-file`](https://github.com/TsFreddie/ug-file) (MIT).
 //!
-//! It is deliberately small and transport-honest: one HTTPS request per connection over the
-//! existing pure-Rust `lightcraft-fetch` client, RSA PKCS#1 v1.5 for the password and the
-//! per-request token, and no credential persistence. The command-line probe in
-//! `src/bin/ugreen-probe.rs` reads secrets from the environment and prints only sanitized results.
+//! It is deliberately small and transport-honest: HTTPS through `ureq`/rustls (its streaming
+//! upload path avoids a relay reset that the hand-rolled fetch writer hit above ~64 KiB), RSA
+//! PKCS#1 v1.5 for the password and the per-request token, and no credential persistence. The
+//! command-line probe in `src/bin/ugreen-probe.rs` reads secrets from the environment and prints
+//! only sanitized results.
 //!
 //! UGOS and UGREENlink are unofficial interfaces. Endpoints can change without notice; a failure
 //! here is reported, never hidden behind another protocol.

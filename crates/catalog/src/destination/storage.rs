@@ -210,18 +210,25 @@ pub fn verify_assets(storage: &dyn DestinationStorage, manifest: &Manifest) -> R
 }
 pub fn publish(storage: &mut dyn DestinationStorage, manifest: &Manifest, parent: Option<&str>) -> Result<Head> {
     verify_assets(storage, manifest)?;
+    let mut manifest = manifest.clone();
     let mut parent = parent.map(str::to_owned);
-    let bootstrap = parent.is_none();
+    let mut bootstrap = parent.is_none();
     match read_head(storage) {
-        Ok(head)
-            if parent.as_deref() == Some(head.token.as_str())
-                && head.manifest.album_id == manifest.album_id
-                && head.manifest.revision < manifest.revision => {}
+        Ok(head) if parent.as_deref() == Some(head.token.as_str()) && head.manifest.album_id == manifest.album_id => {
+            // A retry after the commit landed but the local record was not applied: the manifest
+            // still carries the old revision, so advance it instead of colliding with the head.
+            if manifest.revision <= head.manifest.revision {
+                manifest.revision = head.manifest.revision.saturating_add(1);
+            }
+        }
         Err(Error::Missing(_)) if parent.is_none() => {
-            // A first publish interrupted after its commit but before album.json: adopt that root.
+            // A first publish interrupted after its commit but before album.json: adopt that root
+            // and commit the current manifest as its child, then write the missing bootstrap.
             match recover_root(storage)? {
-                Some(head) if head.manifest.album_id == manifest.album_id && head.manifest.revision < manifest.revision => {
+                Some(head) if head.manifest.album_id == manifest.album_id => {
+                    manifest.revision = head.manifest.revision.saturating_add(1);
                     parent = Some(head.token);
+                    bootstrap = true;
                 }
                 Some(_) => return Err(Error::Conflict("Destination album identity or revision changed".into())),
                 None => {}
@@ -235,7 +242,7 @@ pub fn publish(storage: &mut dyn DestinationStorage, manifest: &Manifest, parent
     let token = sha256(&bytes);
     write_verified(storage, &format!("commits/{token}.json"), &bytes)?;
     if bootstrap {
-        write_verified(storage, "album.json", &serde_json::to_vec_pretty(manifest)?)?;
+        write_verified(storage, "album.json", &serde_json::to_vec_pretty(&manifest)?)?;
     }
     let head = read_head(storage)?;
     if head.token != token {

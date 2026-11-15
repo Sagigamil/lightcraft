@@ -47,6 +47,7 @@ struct SyncProgress {
     total: AtomicU64,
     files: AtomicU64,
     total_files: AtomicU64,
+    stage: AtomicU64,
 }
 
 #[derive(Default)]
@@ -594,13 +595,21 @@ impl App {
         }
         let connection = self.ugreen.connection().ok_or("Connect UGREENlink in the UGREEN settings first")?;
         let folder = self.ugreen_ui.folder.trim().to_string();
-        if folder.is_empty() {
-            return Err("Choose the shared destination folder in UGREEN settings".into());
-        }
-        let base = self.ugreen.resolve_folder(&folder)?;
         let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).ok_or("No such album")?;
-        let path = format!("{}/{}", base.trim_end_matches('/'), lightcraft_engine::destinations::safe_folder_name(&name));
-        self.ugreen_ui.folder = base;
+        // After a restart the settings folder field is empty; an already configured album keeps
+        // its absolute NAS path, so syncing/retrying it does not require re-entering the root.
+        let path = if folder.is_empty() {
+            self.inner
+                .session
+                .destination_record(lightcraft_catalog::AlbumId(id))
+                .map(|record| record.config.path.clone())
+                .filter(|path| !path.is_empty())
+                .ok_or("Choose the shared destination folder in UGREEN settings")?
+        } else {
+            let base = self.ugreen.resolve_folder(&folder)?;
+            self.ugreen_ui.folder = base.clone();
+            format!("{}/{}", base.trim_end_matches('/'), lightcraft_engine::destinations::safe_folder_name(&name))
+        };
         self.inner.run("destination.configure", json!({"id": id, "kind": "ugreenLink", "root": connection.alias, "path": path, "name": name}))?;
         self.start_sync_job(id, &name)
     }
@@ -611,7 +620,12 @@ impl App {
         if self.sync_rx.is_some() {
             return Err("A destination sync is already running".into());
         }
-        let job = self.inner.session.destination_job(lightcraft_catalog::AlbumId(id)).map_err(|e| e.to_string())?;
+        let job = match self.inner.session.destination_job(lightcraft_catalog::AlbumId(id)) {
+            Ok(job) => job,
+            Err(e) => {
+                return Err(e.to_string());
+            }
+        };
         let io = self.inner.session.destination_io.clone().ok_or("Destination storage is unavailable")?;
         let progress = Arc::new(SyncProgress::default());
         let worker_progress = progress.clone();
@@ -624,6 +638,7 @@ impl App {
                     worker_progress.total.store(p.total_bytes, Ordering::Relaxed);
                     worker_progress.files.store(p.files, Ordering::Relaxed);
                     worker_progress.total_files.store(p.total_files, Ordering::Relaxed);
+                    worker_progress.stage.store(u64::from(p.stage), Ordering::Relaxed);
                 });
                 let _ = tx.send(SyncOutcome { album: id, result });
             })
@@ -668,7 +683,9 @@ impl App {
                             );
                         }
                     }
-                    Err(e) => self.inner.toast_error(ctx, e.to_string()),
+                    Err(e) => {
+                        self.inner.toast_error(ctx, e.to_string());
+                    }
                 },
                 Err(e) => {
                     self.inner.session.destination_fail(lightcraft_catalog::AlbumId(outcome.album), e.clone());
@@ -901,10 +918,14 @@ impl eframe::App for App {
                         self.inner.toast_error(&ctx, "Open an album first");
                     }
                 }
-                if ui.button("Sync to UGREEN").clicked() {
+                let sync_button = ui.button("Sync to UGREEN");
+                lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSync", sync_button.rect);
+                if sync_button.clicked() {
                     sync_ugreen = true;
                 }
-                if ui.button("UGREEN Settings").clicked() {
+                let settings_button = ui.button("UGREEN Settings");
+                lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSettings", settings_button.rect);
+                if settings_button.clicked() {
                     self.ugreen_ui.open = true;
                 }
                 if ui.button("Add Album from Destination").clicked() {
@@ -977,10 +998,14 @@ impl eframe::App for App {
                 if let Some(error) = &status.error {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
                 }
-                if retry && ui.button("Retry sync").clicked() {
-                    let name = self.inner.session.catalog.album(album).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
-                    if let Err(e) = self.start_sync_job(album.0, &name) {
-                        self.inner.toast_error(&ctx, e);
+                if retry {
+                    let retry_button = ui.button("Retry sync");
+                    lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenRetry", retry_button.rect);
+                    if retry_button.clicked() {
+                        let name = self.inner.session.catalog.album(album).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
+                        if let Err(e) = self.start_sync_job(album.0, &name) {
+                            self.inner.toast_error(&ctx, e);
+                        }
                     }
                 }
             });

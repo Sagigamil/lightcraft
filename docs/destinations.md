@@ -97,7 +97,7 @@ destination root, creates a safe album folder and syncs the open album) and
 
 ## UGREENlink probe
 
-`crates/ugreen` now contains the pure-Rust UGOS client and a local probe:
+`crates/ugreen` contains the UGOS client (HTTPS through `ureq`/rustls) and a local probe:
 
 ```text
 LIGHTCRAFT_UGREEN_ALIAS=myalias \
@@ -146,6 +146,10 @@ The manifest now requests `android.permission.INTERNET`.
   catalog-revision debounce and skips albums whose ledger has an error/conflict.
 - Thumbnails/previews are not uploaded; the gallery uses the local render cache
   and destination originals. No server-side RAW thumbnail extraction yet.
+- UGREENlink uploads are sliced at 1 MiB using the protocol's `begin_size` /
+  `current_size` resume fields. The relay closes a single request that grows past
+  roughly 1–1.5 MiB from a slow uplink; a 19.6 MB RW2 syncs and verifies in about
+  2–3 minutes on the tablet.
 - The Android destination readback path is capped at 512 MiB per stream (the
   same materialization cap as source reads); a larger video cannot sync yet.
 - An interrupted write leaves a partial object at an immutable path; the next

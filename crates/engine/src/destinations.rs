@@ -301,6 +301,9 @@ pub struct DestinationProgress {
     pub total_bytes: u64,
     pub files: u64,
     pub total_files: u64,
+    /// Coarse stage: 2 destination opened, 3 manifest read, 4 reading a photo, 5 photo read,
+    /// 6 original written, 7 edit written, 8 publishing, 9 done.
+    pub stage: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +337,7 @@ impl DestinationJob {
         record.config = self.config.clone();
         record.album_id = self.album_id.clone();
         let mut storage = io.storage(self.config.kind, &self.config.root, &self.config.path)?;
+        progress(DestinationProgress { total_bytes, total_files, stage: 2, ..Default::default() });
 
         let head = match destination::read_head(storage.as_ref()) {
             Ok(head) => Some(head),
@@ -345,6 +349,7 @@ impl DestinationJob {
         {
             return Err("The destination album has a different identity; refusing to overwrite it".into());
         }
+        progress(DestinationProgress { total_bytes, total_files, stage: 3, ..Default::default() });
         let mut manifest = match &head {
             Some(head) => head.manifest.clone(),
             None => {
@@ -381,7 +386,21 @@ impl DestinationJob {
                 },
             };
             total = total.saturating_add(photo.file_size);
+            progress(DestinationProgress {
+                completed_bytes: total.saturating_sub(photo.file_size),
+                total_bytes,
+                files: bounds.len() as u64,
+                total_files,
+                stage: 4,
+            });
             let bytes = read_photo_bytes(io, photo)?;
+            progress(DestinationProgress {
+                completed_bytes: total.saturating_sub(photo.file_size),
+                total_bytes,
+                files: bounds.len() as u64,
+                total_files,
+                stage: 5,
+            });
             let hash = destination::sha256(&bytes);
             let size = bytes.len() as u64;
             if bound.sha256 != hash || bound.byte_size != size || bound.original_path.is_empty() {
@@ -391,6 +410,13 @@ impl DestinationJob {
                 bound.byte_size = size;
             }
             destination::write_verified(storage.as_mut(), &bound.original_path, &bytes).map_err(|e| e.to_string())?;
+            progress(DestinationProgress {
+                completed_bytes: total.saturating_sub(photo.file_size),
+                total_bytes,
+                files: bounds.len() as u64,
+                total_files,
+                stage: 6,
+            });
             let edit = EditDocument {
                 schema_version: 1,
                 photo_id: bound.photo_id.clone(),
@@ -425,11 +451,16 @@ impl DestinationJob {
                 edit_sha256: bound.edit_sha256.clone(),
             });
             bounds.push(bound);
-            progress(DestinationProgress { completed_bytes: total, total_bytes, files: bounds.len() as u64, total_files });
+            progress(DestinationProgress { completed_bytes: total, total_bytes, files: bounds.len() as u64, total_files, stage: 7 });
         }
 
+        progress(DestinationProgress { completed_bytes: total, total_bytes, files: bounds.len() as u64, total_files, stage: 8 });
         let parent = head.as_ref().map(|h| h.token.clone());
         let published = destination::publish(storage.as_mut(), &manifest, parent.as_deref()).map_err(|e| e.to_string())?;
+        // `publish` may advance the revision when it repairs an interrupted bootstrap; the head is
+        // authoritative for the ledger.
+        manifest.revision = published.manifest.revision;
+        progress(DestinationProgress { completed_bytes: total, total_bytes, files: bounds.len() as u64, total_files, stage: 9 });
         let fingerprint = album_fingerprint_from(&self.photos);
         record.photos = bounds;
         record.fingerprint = fingerprint;

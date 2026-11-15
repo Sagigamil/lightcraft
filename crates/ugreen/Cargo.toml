@@ -20,3 +20,4 @@ rsa = { workspace = true }
 rand_core = { workspace = true }
 rpassword = { workspace = true }
 uuid = { workspace = true }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
