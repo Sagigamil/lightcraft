@@ -77,13 +77,17 @@ fn run() -> Result<(), Error> {
     let root_type = env("LIGHTCRAFT_UGREEN_ROOT_TYPE").and_then(|v| v.parse().ok()).unwrap_or(3u32);
     let base = match (url, alias) {
         (Some(url), _) => url,
+        (None, Some(alias)) if looks_like_host(&alias) => alias,
         (None, Some(alias)) => {
             println!("resolving UGREENlink alias {}", alias);
             Client::resolve_alias(&alias)?
         }
         (None, None) => {
             let value = required("LIGHTCRAFT_UGREEN_ALIAS", "UGREENlink alias or UGOS URL: ")?;
-            if value.starts_with("http://") || value.starts_with("https://") {
+            if value.starts_with("http://") || value.starts_with("https://") || looks_like_host(&value) {
+                if !value.contains("://") {
+                    println!("using direct UGOS URL https://{value}");
+                }
                 value
             } else {
                 println!("resolving UGREENlink alias {}", value);
@@ -147,6 +151,11 @@ fn run() -> Result<(), Error> {
         })
     );
     Ok(())
+}
+
+/// A LAN address typed where the alias is expected (`192.168.1.5:9443`, `nas.local`).
+fn looks_like_host(value: &str) -> bool {
+    (value.contains(':') || value.contains('.')) && !value.contains(char::is_whitespace) && !value.contains('/')
 }
 
 fn join(dir: &str, name: &str) -> String {

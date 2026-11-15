@@ -137,8 +137,10 @@ pub struct Client {
 impl Client {
     /// A client for a direct UGOS base URL (`https://nas.example:9443` or `http://192.168.1.2`).
     pub fn new(base_url: &str) -> Result<Self, Error> {
+        let trimmed = base_url.trim();
+        let normalized = if trimmed.contains("://") { trimmed.to_string() } else { format!("https://{trimmed}") };
         Ok(Self {
-            base: Url::parse(base_url).map_err(Error::Http)?,
+            base: Url::parse(&normalized).map_err(Error::Http)?,
             session: None,
             trust: TrustInfo::default(),
             cancel: AtomicBool::new(false),
@@ -156,7 +158,16 @@ impl Client {
         let mut response = http::post(&url, &json_headers(), &body, &limits).map_err(Error::Http)?;
         let bytes = read_body(&mut response, MAX_JSON, &limits)?;
         let envelope: Envelope<Value> = serde_json::from_slice(&bytes)?;
-        let data = envelope_data(envelope, "UGREENlink lookup")?;
+        let data = match envelope_data(envelope, "UGREENlink lookup") {
+            Ok(data) => data,
+            Err(Error::Api { code: 7022, .. }) => {
+                return Err(Error::Other(format!(
+                    "UGREENlink ID `{}` was not found. Check the ID in Control Panel → Remote Access, or use a direct NAS URL (set LIGHTCRAFT_UGREEN_URL / choose the URL prompt) instead.",
+                    alias.trim()
+                )));
+            }
+            Err(e) => return Err(e),
+        };
         let relay =
             data.get("relayDomain").and_then(Value::as_str).ok_or_else(|| Error::Other("UGREENlink lookup did not return relayDomain".into()))?;
         Ok(format!("https://{}.{}", alias.trim(), relay))
