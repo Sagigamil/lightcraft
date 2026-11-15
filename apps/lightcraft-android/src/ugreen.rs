@@ -1,0 +1,365 @@
+//! UGREENlink as an Android destination: session handling, the NAS storage backend and the
+//! `ugreen://` source scheme used after the SD card is gone.
+#![forbid(unsafe_code)]
+
+use std::io::{Cursor, Read};
+use std::sync::{Arc, Mutex};
+
+use lightcraft_catalog::destination::{DestinationKind, DestinationStorage, Error as DestError};
+use lightcraft_engine::destinations::DestinationIo;
+use lightcraft_ugreen::{Client, Entry, Error, Login, Session};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::destinations::SafDestinationIo;
+use super::platform::Bridge;
+
+const SESSION_KEY: &str = "ugreen-session";
+
+#[derive(Clone)]
+pub struct Connection {
+    /// Logical identity used in `ugreen://` URIs (an alias, or a sanitized direct host).
+    pub alias: String,
+    pub base: String,
+    pub root_type: u32,
+    pub client: Arc<Client>,
+}
+
+#[derive(Clone, Default)]
+pub struct UgreenState {
+    inner: Arc<Mutex<Option<Connection>>>,
+}
+
+pub struct Connected {
+    pub alias: String,
+    pub uid: u64,
+    pub roots: Vec<Entry>,
+}
+
+pub enum Connect {
+    Done(Connected),
+    CodeRequired { token_id: String, urgent_email: Option<String> },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedSession {
+    alias: String,
+    base: String,
+    root_type: u32,
+    session: Session,
+}
+
+impl UgreenState {
+    pub fn connection(&self) -> Option<Connection> {
+        self.inner.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connection().is_some()
+    }
+
+    pub fn alias(&self) -> Option<String> {
+        self.connection().map(|c| c.alias)
+    }
+
+    pub fn root_type(&self) -> u32 {
+        self.connection().map_or(3, |c| c.root_type)
+    }
+
+    pub fn set_root_type(&self, kind: u32) {
+        if let Ok(mut slot) = self.inner.lock()
+            && let Some(connection) = slot.as_mut()
+        {
+            connection.root_type = kind;
+        }
+    }
+
+    /// Resolve the alias/URL, log in and store the keepalive session. When OTP is required and
+    /// `otp` is absent, returns the challenge; the caller asks for the code and calls `verify`.
+    pub fn connect(&self, target: &str, username: &str, password: &str, otp: Option<&str>) -> Result<Connect, String> {
+        let target = target.trim();
+        if target.is_empty() || username.trim().is_empty() || password.is_empty() {
+            return Err("Alias, username and password are required".into());
+        }
+        let is_url = target.starts_with("http://") || target.starts_with("https://") || target.contains('.') || target.contains(':');
+        let (alias, base) = if is_url {
+            (logical_alias(target), target.to_string())
+        } else {
+            let base = Client::resolve_alias(target).map_err(|e| e.to_string())?;
+            (logical_alias(target), base)
+        };
+        let mut client = Client::new(&base).map_err(|e| e.to_string())?;
+        let mut login = client.login(username, password, true).map_err(|e| e.to_string())?;
+        if let Login::CodeRequired { token_id, urgent_email, .. } = &login {
+            let Some(code) = otp.filter(|c| !c.trim().is_empty()) else {
+                return Ok(Connect::CodeRequired { token_id: token_id.clone(), urgent_email: urgent_email.clone() });
+            };
+            // Do not add this device to the NAS's trusted-device list by default.
+            login = client.verify_code(token_id, code.trim(), false).map_err(|e| e.to_string())?;
+        }
+        let session = match login {
+            Login::Success(session) => session,
+            Login::CodeRequired { token_id, urgent_email, .. } => {
+                return Ok(Connect::CodeRequired { token_id, urgent_email });
+            }
+        };
+        let client = Arc::new(client);
+        let connection = Connection { alias, base, root_type: 3, client: client.clone() };
+        let roots = roots_of(client.as_ref(), 3).or_else(|_| roots_of(client.as_ref(), 4)).unwrap_or_default();
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = Some(connection);
+        }
+        Ok(Connect::Done(Connected { alias: self.alias().unwrap_or_default(), uid: session.uid, roots }))
+    }
+
+    pub fn save(&self, bridge: &Bridge) -> Result<(), String> {
+        let Some(connection) = self.connection() else { return Ok(()) };
+        let Some(session) = connection.client.session().cloned() else { return Ok(()) };
+        let saved = SavedSession { alias: connection.alias, base: connection.base, root_type: connection.root_type, session };
+        let value = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+        bridge.call(json!({"op":"secureSet", "key":SESSION_KEY, "value":value})).map(|_| ())
+    }
+
+    pub fn load(&self, bridge: &Bridge) -> Result<bool, String> {
+        let reply = bridge.call(json!({"op":"secureGet", "key":SESSION_KEY}))?;
+        let Some(value) = reply.get("value").and_then(Value::as_str) else { return Ok(false) };
+        let saved: SavedSession = serde_json::from_str(value).map_err(|e| e.to_string())?;
+        let mut client = Client::new(&saved.base).map_err(|e| e.to_string())?;
+        client.restore(saved.session);
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = Some(Connection { alias: saved.alias, base: saved.base, root_type: saved.root_type, client: Arc::new(client) });
+        }
+        Ok(true)
+    }
+
+    pub fn disconnect(&self, bridge: &Bridge) -> Result<(), String> {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = None;
+        }
+        bridge.call(json!({"op":"secureDelete", "key":SESSION_KEY})).map(|_| ())
+    }
+
+    /// Root entries, for choosing the shared folder.
+    pub fn roots(&self) -> Result<Vec<Entry>, String> {
+        let connection = self.connection().ok_or("Connect to UGREENlink first")?;
+        roots_of(connection.client.as_ref(), connection.root_type).or_else(|_| roots_of(connection.client.as_ref(), 3)).map_err(|e| e.to_string())
+    }
+
+    /// Resolve `/LightCraft` (or a name) to the NAS absolute path (`/volume1/LightCraft`).
+    pub fn resolve_folder(&self, folder: &str) -> Result<String, String> {
+        let connection = self.connection().ok_or("Connect to UGREENlink first")?;
+        let folder = folder.trim();
+        if folder.is_empty() {
+            return Err("Choose a destination folder".into());
+        }
+        // Only a real NAS mount path is already absolute; `/LightCraft` is only a root name.
+        if folder.starts_with("/volume") || folder.starts_with("/home") {
+            return Ok(folder.to_string());
+        }
+        let wanted = folder.rsplit('/').next().unwrap_or(folder);
+        for kind in [connection.root_type, 3, 4] {
+            if let Ok(roots) = roots_of(connection.client.as_ref(), kind)
+                && let Some(entry) = roots.iter().find(|e| e.name.eq_ignore_ascii_case(wanted))
+                && !entry.path.is_empty()
+            {
+                return Ok(entry.path.clone());
+            }
+        }
+        Ok(folder.to_string())
+    }
+
+    pub fn create_folder(&self, path: &str) -> Result<(), String> {
+        let connection = self.connection().ok_or("Connect to UGREENlink first")?;
+        if connection.client.exists(path).map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        connection.client.mkdir(path, true).map_err(|e| e.to_string())
+    }
+
+    /// Read a `ugreen://alias/absolute/path` source (the fallback after the SD card is gone).
+    pub fn read_uri(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let (alias, path) = parse_uri(uri).ok_or("Malformed ugreen:// source")?;
+        let connection = self.connection().ok_or("UGREENlink is not connected")?;
+        if !alias.is_empty() && alias != connection.alias {
+            return Err("The photo belongs to another UGREENlink destination".into());
+        }
+        connection.client.download(&path).map_err(|e| e.to_string())
+    }
+
+    pub fn exists_uri(&self, uri: &str) -> bool {
+        let Some((alias, path)) = parse_uri(uri) else { return false };
+        let Some(connection) = self.connection() else { return false };
+        if !alias.is_empty() && alias != connection.alias {
+            return false;
+        }
+        connection.client.exists(&path).unwrap_or(false)
+    }
+
+    fn storage(&self, root: &str, path: &str) -> Result<Box<dyn DestinationStorage>, String> {
+        let connection = self.connection().ok_or("Connect to UGREENlink first")?;
+        if !root.is_empty() && root != connection.alias {
+            return Err("This album belongs to a different UGREENlink destination".into());
+        }
+        Ok(Box::new(UgreenStorage { client: connection.client, base: path.trim_end_matches('/').to_string(), root_type: connection.root_type }))
+    }
+
+    fn uri_for(&self, root: &str, path: &str, relative: &str) -> Result<String, String> {
+        let connection = self.connection().ok_or("Connect to UGREENlink first")?;
+        if !root.is_empty() && root != connection.alias {
+            return Err("This album belongs to a different UGREENlink destination".into());
+        }
+        let full = join(path, relative);
+        Ok(format!("ugreen://{}{}", connection.alias, if full.starts_with('/') { full } else { format!("/{full}") }))
+    }
+}
+
+fn logical_alias(target: &str) -> String {
+    let stripped = target.trim().trim_start_matches("https://").trim_start_matches("http://");
+    let alias: String = stripped.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
+    if alias.is_empty() { "ugreen".into() } else { alias }
+}
+
+fn parse_uri(uri: &str) -> Option<(&str, String)> {
+    let rest = uri.strip_prefix("ugreen://")?;
+    match rest.split_once('/') {
+        Some((alias, path)) => Some((alias, format!("/{path}"))),
+        None => Some((rest, "/".into())),
+    }
+}
+
+fn roots_of(client: &Client, root_type: u32) -> Result<Vec<Entry>, Error> {
+    let mut roots = client.list_dir("", root_type)?;
+    // The root may also be listed at `/`; merge without duplicates.
+    if let Ok(more) = client.list_dir("/", root_type) {
+        for entry in more {
+            if !roots.iter().any(|e| e.path == entry.path) {
+                roots.push(entry);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+struct UgreenStorage {
+    client: Arc<Client>,
+    base: String,
+    root_type: u32,
+}
+
+impl UgreenStorage {
+    fn full(&self, path: &str) -> String {
+        join(&self.base, path)
+    }
+    fn exists(&self, path: &str) -> Result<bool, DestError> {
+        self.client.exists(&self.full(path)).map_err(io)
+    }
+}
+
+impl DestinationStorage for UgreenStorage {
+    fn list(&self, path: &str) -> Result<Vec<String>, DestError> {
+        if !self.exists(path)? {
+            return Ok(Vec::new());
+        }
+        let entries = self.client.list_dir(&self.full(path), self.root_type).map_err(io)?;
+        Ok(entries.into_iter().map(|e| e.name).collect())
+    }
+    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, DestError> {
+        if !self.exists(path)? {
+            return Err(DestError::Missing(path.into()));
+        }
+        let bytes = self.client.download(&self.full(path)).map_err(io)?;
+        Ok(Box::new(Cursor::new(bytes)))
+    }
+    fn write_new(&mut self, path: &str, source: &mut dyn Read) -> Result<(), DestError> {
+        let full = self.full(path);
+        if self.client.exists(&full).map_err(io)? {
+            return Err(DestError::Conflict(format!("{path} exists")));
+        }
+        if let Some(parent) = full.rsplit_once('/').map(|(dir, _)| dir)
+            && !parent.is_empty()
+            && parent != "/"
+            && !self.client.exists(parent).map_err(io)?
+        {
+            self.client.mkdir(parent, true).map_err(io)?;
+        }
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes)?;
+        self.client.upload(&full, &bytes).map_err(io)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), DestError> {
+        if !self.exists(path)? {
+            return Err(DestError::Missing(path.into()));
+        }
+        self.client.trash(&self.full(path)).map_err(io)
+    }
+}
+
+fn join(base: &str, relative: &str) -> String {
+    if relative.is_empty() {
+        base.to_string()
+    } else if base.is_empty() || base == "/" {
+        format!("/{relative}")
+    } else {
+        format!("{}/{}", base.trim_end_matches('/'), relative)
+    }
+}
+
+fn io(error: Error) -> DestError {
+    DestError::Io(std::io::Error::other(error.to_string()))
+}
+
+/// Android's destination host: local SAF folders and UGREENlink.
+pub struct AndroidDestinationIo {
+    pub saf: Arc<SafDestinationIo>,
+    pub ugreen: UgreenState,
+}
+
+impl DestinationIo for AndroidDestinationIo {
+    fn storage(&self, kind: DestinationKind, root: &str, path: &str) -> Result<Box<dyn DestinationStorage>, String> {
+        match kind {
+            DestinationKind::LocalFolder => self.saf.storage(kind, root, path),
+            DestinationKind::UgreenLink => self.ugreen.storage(root, path),
+        }
+    }
+
+    fn read_source(&self, path: &str) -> Result<Vec<u8>, String> {
+        if path.starts_with("ugreen://") { self.ugreen.read_uri(path) } else { self.saf.read_source(path) }
+    }
+
+    fn uri_for(&self, kind: DestinationKind, root: &str, path: &str, relative: &str) -> Result<String, String> {
+        match kind {
+            DestinationKind::LocalFolder => self.saf.uri_for(kind, root, path, relative),
+            DestinationKind::UgreenLink => self.ugreen.uri_for(root, path, relative),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uris_round_trip_and_reject_foreign_aliases() {
+        assert_eq!(
+            parse_uri("ugreen://gamilnas/volume1/LightCraft/originals/a.jpg"),
+            Some(("gamilnas", "/volume1/LightCraft/originals/a.jpg".into()))
+        );
+        assert_eq!(parse_uri("ugreen://gamilnas"), Some(("gamilnas", "/".into())));
+        assert_eq!(parse_uri("content://x"), None);
+    }
+
+    #[test]
+    fn friendly_and_direct_targets_get_a_safe_alias() {
+        assert_eq!(logical_alias("gamilnas"), "gamilnas");
+        assert_eq!(logical_alias("https://gamilnas.aar4.ug.link"), "gamilnas.aar4.ug.link");
+        assert_eq!(logical_alias("https://192.168.1.2:9443"), "192.168.1.2-9443");
+    }
+
+    #[test]
+    fn joins_absolute_and_relative_paths() {
+        assert_eq!(join("/volume1/LightCraft", "originals/a.jpg"), "/volume1/LightCraft/originals/a.jpg");
+        assert_eq!(join("/", "album.json"), "/album.json");
+        assert_eq!(join("/volume1/LightCraft", ""), "/volume1/LightCraft");
+    }
+}

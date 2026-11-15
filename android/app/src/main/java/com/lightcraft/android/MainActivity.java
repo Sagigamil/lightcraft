@@ -7,19 +7,28 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /** Only platform services live here. All editing and UI code lives in Rust. */
 public final class MainActivity extends NativeActivity {
     private static final int OPEN = 101, DESTINATION = 102, SAVE = 103, ALBUM_DESTINATION = 104;
+    private static final String KEYSTORE = "AndroidKeyStore", UGREEN_KEY = "lightcraft-ugreen";
     private final ConcurrentLinkedQueue<JSONObject> events = new ConcurrentLinkedQueue<>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Object sourceLock = new Object();
@@ -129,6 +138,42 @@ public final class MainActivity extends NativeActivity {
             }
         }
     }
+    /** The app's one AES key in Android Keystore (generated once). */
+    private SecretKey secureKey() throws Exception {
+        KeyStore store = KeyStore.getInstance(KEYSTORE);
+        store.load(null);
+        if (!store.containsAlias(UGREEN_KEY)) {
+            KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
+            generator.init(new KeyGenParameterSpec.Builder(UGREEN_KEY,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+            generator.generateKey();
+        }
+        return (SecretKey) store.getKey(UGREEN_KEY, null);
+    }
+
+    private void securePut(String key, String value) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, secureKey());
+        byte[] iv = cipher.getIV(), data = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
+        String stored = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(data, Base64.NO_WRAP);
+        prefs.edit().putString(key, stored).commit();
+    }
+
+    private String secureGet(String key) throws Exception {
+        String stored = prefs.getString(key, null);
+        if (stored == null) return null;
+        int split = stored.indexOf(':');
+        if (split < 1) return null;
+        byte[] iv = Base64.decode(stored.substring(0, split), Base64.NO_WRAP);
+        byte[] data = Base64.decode(stored.substring(split + 1), Base64.NO_WRAP);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, secureKey(), new GCMParameterSpec(128, iv));
+        return new String(cipher.doFinal(data), StandardCharsets.UTF_8);
+    }
+
     /** Resolve a relative path below a persisted SAF tree, one display-name component at a time. */
     private Uri resolveDestination(Uri tree, String path) throws Exception {
         String docId = DocumentsContract.getTreeDocumentId(tree);
@@ -471,6 +516,18 @@ public final class MainActivity extends NativeActivity {
                     try (Cursor c = getContentResolver().query(Uri.parse(q.getString("uri")), new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
                         r.put("exists", c != null && c.moveToFirst());
                     } break;
+                }
+                // Keystore-backed values (the UGREEN keepalive session; never a password).
+                case "secureSet": {
+                    securePut(q.getString("key"), q.getString("value"));
+                    r.put("value", true); break;
+                }
+                case "secureGet": {
+                    r.put("value", secureGet(q.getString("key"))); break;
+                }
+                case "secureDelete": {
+                    prefs.edit().remove(q.getString("key")).apply();
+                    r.put("value", true); break;
                 }
                 // ---- destination-backed albums (SAF). Relative paths never leave the tree.
                 case "albumDestination": picker(ALBUM_DESTINATION); break;

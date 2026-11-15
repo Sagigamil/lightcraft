@@ -41,9 +41,18 @@ impl DestinationConfig {
         if self.root.trim().is_empty() || self.root.len() > 8192 {
             return Err("Choose a destination folder".into());
         }
-        // An empty path means the chosen root is the album folder itself (Add from Destination
-        // can find `album.json` there).
-        if !self.path.is_empty() {
+        // A local path is relative to its SAF/filesystem root; a UGREEN path is absolute on the NAS.
+        // An empty path means the chosen root is the album folder itself.
+        if self.kind == DestinationKind::UgreenLink {
+            if self.path.is_empty()
+                || !self.path.starts_with('/')
+                || self.path.len() > 4096
+                || self.path.split('/').any(|part| part == "..")
+                || self.path.chars().any(char::is_control)
+            {
+                return Err("A NAS album path must be an absolute path without `..`".into());
+            }
+        } else if !self.path.is_empty() {
             destination::validate_path(&self.path).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -150,7 +159,9 @@ pub struct LocalDestinationIo;
 #[cfg(not(target_arch = "wasm32"))]
 impl DestinationIo for LocalDestinationIo {
     fn storage(&self, kind: DestinationKind, root: &str, path: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
-        kind.supported().map_err(|e| e.to_string())?;
+        if kind != DestinationKind::LocalFolder {
+            return Err("This host only supports local-folder destinations".into());
+        }
         let base = safe_join(Path::new(root), path)?;
         Ok(Box::new(LocalStorage { base }))
     }
@@ -158,7 +169,9 @@ impl DestinationIo for LocalDestinationIo {
         std::fs::read(path).map_err(|e| format!("{path}: {e}"))
     }
     fn uri_for(&self, kind: DestinationKind, root: &str, path: &str, relative: &str) -> std::result::Result<String, String> {
-        kind.supported().map_err(|e| e.to_string())?;
+        if kind != DestinationKind::LocalFolder {
+            return Err("This host only supports local-folder destinations".into());
+        }
         let base = safe_join(Path::new(root), path)?;
         let joined = safe_join(&base, relative)?;
         Ok(joined.to_string_lossy().to_string())

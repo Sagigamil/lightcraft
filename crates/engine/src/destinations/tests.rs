@@ -58,7 +58,9 @@ struct MemoryIo {
 
 impl DestinationIo for MemoryIo {
     fn storage(&self, kind: DestinationKind, _root: &str, _path: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
-        kind.supported().map_err(|e| e.to_string())?;
+        if kind != DestinationKind::LocalFolder {
+            return Err("The memory backend only supports local folders".into());
+        }
         Ok(Box::new(MemoryStorage { memory: self.memory.clone() }))
     }
     fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
@@ -328,11 +330,18 @@ fn a_local_folder_destination_writes_and_verifies_real_files() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The portable format accepts UGREENlink now that the live probe passed; a host without the
+/// NAS backend still refuses to sync it instead of silently writing somewhere else.
 #[test]
-fn ugreenlink_is_refused_until_its_proof_of_concept_passes() {
+fn ugreenlink_is_configured_but_a_local_host_refuses_to_sync_it() {
     let memory = Memory::default();
     let album = AlbumId(1);
     let mut s = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first")]);
-    let e = s.execute("destination.configure", &json!({"id": 1, "kind": "ugreenLink", "root": "nas", "path": "Trip"})).unwrap_err();
-    assert!(e.to_string().contains("UGREENlink is not enabled"), "{e}");
+    let configured =
+        s.execute("destination.configure", &json!({"id": 1, "kind": "ugreenLink", "root": "gamilnas", "path": "/volume1/LightCraft"})).unwrap();
+    assert_eq!(configured["dot"], "grey");
+    assert!(DestinationConfig { kind: DestinationKind::UgreenLink, root: "gamilnas".into(), path: "/volume1/LightCraft".into() }.validate().is_ok());
+    assert!(DestinationConfig { kind: DestinationKind::UgreenLink, root: "gamilnas".into(), path: "LightCraft".into() }.validate().is_err());
+    let e = s.execute("destination.sync", &json!({"id": 1})).unwrap_err();
+    assert!(e.to_string().contains("only supports local folders"), "{e}");
 }

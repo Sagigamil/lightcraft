@@ -279,6 +279,27 @@ impl Client {
         Ok(files.into_iter().map(|e| Entry { name: e.name, path: e.path, size: e.size, mtime: e.mtime, is_dir: e.file_type == 1 }).collect())
     }
 
+    /// Whether a file or directory exists. The parent listing is tried with the shared and
+    /// personal root types, so a standard user and an admin both work.
+    pub fn exists(&self, path: &str) -> Result<bool, Error> {
+        let (dir, name) = split_path(path)?;
+        let mut parents = vec![dir.to_string()];
+        if dir == "/" {
+            parents.push(String::new());
+        }
+        for parent in parents {
+            for kind in [3u32, 4u32] {
+                if let Ok(entries) = self.list_dir(&parent, kind)
+                    && entries.iter().any(|e| e.name.eq_ignore_ascii_case(name))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Create a folder (and its parents when `recursive`).
     pub fn mkdir(&self, path: &str, recursive: bool) -> Result<(), Error> {
         let body = serde_json::to_vec(&json!({ "path": path, "no_recursive_creation": !recursive }))?;
         self.api::<Value>("POST", "/ugreen/v2/filemgr/createFolder", None, true, Some(&body), &json_headers())?;

@@ -18,7 +18,7 @@ pub enum Error {
     #[error("Invalid album JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
-/// Both advertised destinations; NAS stays gated until its device proof of concept passes.
+/// Both destinations; a host without the NAS backend refuses UGREENlink at storage time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DestinationKind {
@@ -27,10 +27,9 @@ pub enum DestinationKind {
 }
 impl DestinationKind {
     pub fn supported(self) -> Result<()> {
-        match self {
-            Self::LocalFolder => Ok(()),
-            Self::UgreenLink => Err(Error::Invalid("UGREENlink is not enabled: authentication, OTP, session renewal and streaming have not passed the NAS/Android proof of concept. No alternative protocol will be used.".into())),
-        }
+        // The live UGREENlink probe (login, OTP, list, upload, download, SHA-256, trash) passed.
+        // A host without the NAS backend still refuses it through `DestinationIo::storage`.
+        Ok(())
     }
 }
 pub fn validate_path(path: &str) -> Result<()> {

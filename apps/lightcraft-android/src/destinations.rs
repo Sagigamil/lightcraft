@@ -31,7 +31,9 @@ impl SafDestinationIo {
 
 impl DestinationIo for SafDestinationIo {
     fn storage(&self, kind: DestinationKind, root: &str, path: &str) -> Result<Box<dyn DestinationStorage>, String> {
-        kind.supported().map_err(|e| e.to_string())?;
+        if kind != DestinationKind::LocalFolder {
+            return Err("Use the UGREENlink backend for a NAS destination".into());
+        }
         Ok(Box::new(SafStorage {
             bridge: self.bridge.clone(),
             staging: self.staging.clone(),
@@ -46,7 +48,9 @@ impl DestinationIo for SafDestinationIo {
     }
 
     fn uri_for(&self, kind: DestinationKind, root: &str, path: &str, relative: &str) -> Result<String, String> {
-        kind.supported().map_err(|e| e.to_string())?;
+        if kind != DestinationKind::LocalFolder {
+            return Err("Use the UGREENlink backend for a NAS destination".into());
+        }
         let full = join(path, relative);
         let reply = self.bridge.call(json!({"op":"destUri", "tree":root, "path":full}))?;
         reply.get("uri").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "Android returned no destination URI".into())

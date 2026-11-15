@@ -6,10 +6,10 @@ user-chosen destination folder (UGREEN NAS via UGREENlink, or a local folder via
 Android's Storage Access Framework), while the originals stay on the SD card
 while it is available.
 
-`UGREENlink` is deliberately gated: its authentication, OTP, session renewal and
-streaming have not passed an Android proof of concept. The command refuses it
-with a clear error; there is **no WebDAV or protocol fallback**. Local SAF
-folders are the supported destination today.
+`UGREENlink` passed a live proof of concept (login, OTP, relay listing, upload,
+download, SHA-256 and recycle-bin trash) and is supported on Android. A host
+without the NAS backend (for example the desktop local-folder backend) refuses
+it at storage time; there is **no WebDAV or protocol fallback**.
 
 ## Portable album folder
 
@@ -112,15 +112,32 @@ and the password/OTP are hidden. For scripts, set `LIGHTCRAFT_UGREEN_URL`
 instead of the alias and `LIGHTCRAFT_UGREEN_OTP=123456` when OTP is required. The probe
 logs in, checks the session, lists the folder, uploads and downloads a small
 test file, verifies SHA-256 and trashes it. Its final JSON report contains no
-password, token, session id or RSA key. The app's UGREENlink destination stays
-gated until that live probe passes.
+password, token, session id or RSA key. A live run passed against a UGREEN NAS over
+the public relay (`gamilnas.aar4.ug.link`), including a standard user writing to a
+shared folder.
+
+### Android
+
+The Android app now has **UGREEN Settings** in its toolbar:
+
+- UGREENlink ID or direct URL, UGOS username, password (hidden), OTP.
+- On success it stores only the keepalive session, AES-GCM encrypted with a key in
+  Android Keystore; the password is cleared and never persisted.
+- The session is restored on the next launch without asking for the password again.
+- Choose the shared destination folder from the discovered roots, then **Sync to
+  UGREEN** creates `<folder>/<album name>` on the NAS, configures the album and runs
+  the same verified sync.
+- `Photo.fallback` for those albums is a `ugreen://<alias>/<absolute NAS path>` source;
+  the image loader, availability probe, merge and export read it when the SD card is
+  gone. This is outside-LAN access through UGREENlink, with no LAN URL or WebDAV.
+
+The manifest now requests `android.permission.INTERNET`.
 
 ## Known limits in this build
 
-- UGREENlink is not wired into the app yet; only the Rust probe is implemented (gated by design).
-- Android runs `destination.sync` on the UI thread; a large album blocks until
-  it finishes. The engine commands are synchronous by design so a host can move
-  them to a worker.
+- Android runs UGREEN settings/connect and `destination.sync` on the UI thread; a large
+  album blocks until it finishes (the engine commands are synchronous so a host can move
+  them to a worker later).
 - Thumbnails/previews are not uploaded; the gallery uses the local render cache
   and destination originals. No server-side RAW thumbnail extraction yet.
 - The Android destination readback path is capped at 512 MiB per stream (the
@@ -141,8 +158,8 @@ gated until that live probe passes.
   serialization.
 - `crates/engine/src/destinations/tests.rs`: green only after verification, any
   edit turns orange, corrupt readback never green, fresh-install restore by
-  album UUID, reopening a library keeps the ledger and binding, UGREENlink
-  refusal.
+  album UUID, reopening a library keeps the ledger and binding, and a local host
+  refusing a UGREENlink album.
 - `crates/engine/src/tests_import.rs`: destination fallback keeps a photo out
   of `Missing Photos`; Android `content://` probe regression.
 - `a_v14_library_keeps_every_format_field`: `Photo.fallback` and

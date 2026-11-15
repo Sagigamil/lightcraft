@@ -37,7 +37,9 @@ Physical SD disconnect/reconnect, NAS cellular/OTP and 1k/10k/50k real RAW bench
 - Docs: `docs/destinations.md`. Remaining: UGREENlink proof of concept, background Android sync,
   destination thumbnails, real hardware/data acceptance runs.
 - UGREENlink: added the pure-Rust `lightcraft-ugreen` client (UGOS RSA login, OTP, keepalive
-  session, list, three-step upload, download, trash) and `ugreen-probe`, which keeps credentials in
-  the environment and prints only sanitized results. The app destination remains gated until the
-  live NAS/cellular probe passes; Android still needs the INTERNET permission and a settings/Keystore
-  UI before it can use the client.
+  session, list, three-step upload, download, trash) and `ugreen-probe`. A live probe passed over
+  the public relay, including a standard user writing to a shared folder.
+- Android: INTERNET permission; Keystore-backed keepalive session; UGREEN Settings dialog;
+  `UgreenLinkIo` storage backend; `Sync to UGREEN`; `ugreen://` routing in the file loader,
+  availability probe, merge and export. Remaining: background sync worker, NAS thumbnails,
+  and the tablet/acceptance runs.

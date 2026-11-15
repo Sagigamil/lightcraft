@@ -36,9 +36,25 @@ enum DestinationPick {
     Add,
 }
 
+#[derive(Default)]
+struct UgreenUi {
+    open: bool,
+    alias: String,
+    user: String,
+    password: String,
+    otp: String,
+    token_id: Option<String>,
+    folder: String,
+    roots: Vec<lightcraft_ugreen::Entry>,
+    status: String,
+    error: Option<String>,
+}
+
 struct App {
     inner: LightcraftApp,
     bridge: Arc<Bridge>,
+    ugreen: super::ugreen::UgreenState,
+    ugreen_ui: UgreenUi,
     destination_pick: Option<DestinationPick>,
     /// Albums found by `destination.discover`, offered in a small window.
     destination_albums: Vec<Value>,
@@ -261,15 +277,28 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
         }
     }
     let names: Names = Arc::default();
+    // A saved keepalive UGREENlink session is restored without asking for the password again.
+    let ugreen = super::ugreen::UgreenState::default();
+    if let Ok(true) = ugreen.load(&bridge) {
+        log::info!("UGREENlink session restored");
+    }
     let b = bridge.clone();
-    super::sources::configure(&mut session, Arc::new(move |uri| b.read(uri)), names.clone());
+    let u = ugreen.clone();
+    let read: lightcraft_engine::merge::ByteReader = Arc::new(move |uri| if uri.starts_with("ugreen://") { u.read_uri(uri) } else { b.read(uri) });
+    super::sources::configure(&mut session, read, names.clone());
     let b = bridge.clone();
+    let u = ugreen.clone();
     session.media.availability.set_probe(Arc::new(move |uri| {
-        b.call(json!({"op":"exists", "uri":uri})).ok().and_then(|v| v.get("exists").and_then(Value::as_bool)).unwrap_or(false)
+        if uri.starts_with("ugreen://") {
+            u.exists_uri(uri)
+        } else {
+            b.call(json!({"op":"exists", "uri":uri})).ok().and_then(|v| v.get("exists").and_then(Value::as_bool)).unwrap_or(false)
+        }
     }));
-    // Destination-backed albums: SAF documents, never a raw Path::exists or File read.
+    // Destination-backed albums: SAF documents or UGREENlink, never a raw Path::exists or File read.
     let staging = dir.join("destination-staging");
-    session.set_destination_io(Arc::new(super::destinations::SafDestinationIo::new(bridge.clone(), staging)));
+    let saf = Arc::new(super::destinations::SafDestinationIo::new(bridge.clone(), staging));
+    session.set_destination_io(Arc::new(super::ugreen::AndroidDestinationIo { saf, ugreen: ugreen.clone() }));
     let b = bridge.clone();
     let staging = dir.join("exports");
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -347,9 +376,16 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             }
             let ctx = cc.egui_ctx.clone();
             inner.session.media.availability.run_in_background(Arc::new(move || ctx.request_repaint()));
+            let ugreen_ui = UgreenUi {
+                alias: ugreen.alias().unwrap_or_default(),
+                status: if ugreen.is_connected() { "Connected".into() } else { "Not connected".into() },
+                ..Default::default()
+            };
             Ok(Box::new(App {
                 inner,
                 bridge,
+                ugreen,
+                ugreen_ui,
                 destination_pick: None,
                 destination_albums: Vec::new(),
                 destination_root: None,
@@ -460,6 +496,58 @@ impl App {
             },
             None => {}
         }
+    }
+
+    /// Connect to UGREENlink with the values in the settings window; stores only the session.
+    fn connect_ugreen(&mut self) {
+        let otp = (!self.ugreen_ui.otp.trim().is_empty()).then(|| self.ugreen_ui.otp.trim().to_string());
+        match self.ugreen.connect(self.ugreen_ui.alias.trim(), self.ugreen_ui.user.trim(), &self.ugreen_ui.password, otp.as_deref()) {
+            Ok(super::ugreen::Connect::Done(connected)) => {
+                self.ugreen_ui.status = format!("Connected as {} (uid {})", connected.alias, connected.uid);
+                self.ugreen_ui.error = None;
+                self.ugreen_ui.token_id = None;
+                self.ugreen_ui.password.clear();
+                self.ugreen_ui.otp.clear();
+                self.ugreen_ui.roots = connected.roots;
+                if self.ugreen_ui.folder.trim().is_empty()
+                    && let Some(root) = self.ugreen_ui.roots.first()
+                {
+                    self.ugreen_ui.folder = root.path.clone();
+                }
+                if let Err(e) = self.ugreen.save(&self.bridge) {
+                    self.ugreen_ui.error = Some(format!("Session was not saved: {e}"));
+                }
+            }
+            Ok(super::ugreen::Connect::CodeRequired { token_id, urgent_email }) => {
+                self.ugreen_ui.token_id = Some(token_id);
+                self.ugreen_ui.status = format!(
+                    "OTP required (sent to {}) — enter the code and press Connect again",
+                    urgent_email.as_deref().unwrap_or("the configured device")
+                );
+                self.ugreen_ui.error = None;
+            }
+            Err(e) => {
+                self.ugreen_ui.error = Some(e);
+                self.ugreen_ui.status = "Not connected".into();
+            }
+        }
+    }
+
+    /// Create `<selected shared folder>/<album name>` and sync the album through UGREENlink.
+    fn sync_album_to_ugreen(&mut self, id: u64) -> Result<(), String> {
+        let connection = self.ugreen.connection().ok_or("Connect UGREENlink in the UGREEN settings first")?;
+        let folder = self.ugreen_ui.folder.trim().to_string();
+        if folder.is_empty() {
+            return Err("Choose the shared destination folder in UGREEN settings".into());
+        }
+        let base = self.ugreen.resolve_folder(&folder)?;
+        let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).ok_or("No such album")?;
+        let path = format!("{}/{}", base.trim_end_matches('/'), lightcraft_engine::destinations::safe_folder_name(&name));
+        self.ugreen.create_folder(&path)?;
+        self.ugreen_ui.folder = base;
+        self.inner.run("destination.configure", json!({"id": id, "kind": "ugreenLink", "root": connection.alias, "path": path, "name": name}))?;
+        self.inner.run("destination.sync", json!({"id": id}))?;
+        Ok(())
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -631,6 +719,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let mut sync_ugreen = false;
         egui::Panel::top("android-storage").show(ui, |ui| {
             // NativeActivity may composite the status bar over the surface even
             // when decor fitting is enabled. Reserve its typical inset here so
@@ -651,6 +740,12 @@ impl eframe::App for App {
                     } else {
                         self.inner.toast_error(&ctx, "Open an album first");
                     }
+                }
+                if ui.button("Sync to UGREEN").clicked() {
+                    sync_ugreen = true;
+                }
+                if ui.button("UGREEN Settings").clicked() {
+                    self.ugreen_ui.open = true;
                 }
                 if ui.button("Add Album from Destination").clicked() {
                     self.destination_pick = Some(DestinationPick::Add);
@@ -680,6 +775,97 @@ impl eframe::App for App {
             });
         });
         self.inner.ui(ui);
+        if sync_ugreen {
+            if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
+                match self.sync_album_to_ugreen(id.0) {
+                    Ok(()) => self.inner.toast(&ctx, "Synced the album to UGREENlink"),
+                    Err(e) => self.inner.toast_error(&ctx, e),
+                }
+            } else {
+                self.inner.toast_error(&ctx, "Open an album first");
+            }
+        }
+        // UGREENlink settings: only the keepalive session is saved, never the password.
+        if self.ugreen_ui.open {
+            let mut open = true;
+            let status = self.ugreen_ui.status.clone();
+            let error = self.ugreen_ui.error.clone();
+            let roots = self.ugreen_ui.roots.clone();
+            let mut root_kind = self.ugreen.root_type();
+            let mut refresh_roots = false;
+            let mut connect = false;
+            let mut disconnect = false;
+            let mut chosen: Option<String> = None;
+            egui::Window::new("UGREENlink destination").open(&mut open).collapsible(false).show(&ctx, |ui| {
+                ui.label(status);
+                if let Some(error) = error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                egui::Grid::new("ugreen-grid").num_columns(2).show(ui, |ui| {
+                    ui.label("UGREENlink ID or URL");
+                    ui.text_edit_singleline(&mut self.ugreen_ui.alias);
+                    ui.end_row();
+                    ui.label("UGOS username");
+                    ui.text_edit_singleline(&mut self.ugreen_ui.user);
+                    ui.end_row();
+                    ui.label("Password");
+                    ui.add(egui::TextEdit::singleline(&mut self.ugreen_ui.password).password(true));
+                    ui.end_row();
+                    ui.label("OTP (if required)");
+                    ui.add(egui::TextEdit::singleline(&mut self.ugreen_ui.otp).password(true));
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Connect").clicked() {
+                        connect = true;
+                    }
+                    if ui.button("Disconnect").clicked() {
+                        disconnect = true;
+                    }
+                });
+                ui.separator();
+                ui.label("Shared destination folder (an album folder is created below it):");
+                ui.text_edit_singleline(&mut self.ugreen_ui.folder);
+                ui.horizontal(|ui| {
+                    ui.label("Root type:");
+                    ui.selectable_value(&mut root_kind, 3, "Shared");
+                    ui.selectable_value(&mut root_kind, 4, "Personal");
+                    if ui.button("Refresh roots").clicked() {
+                        refresh_roots = true;
+                    }
+                });
+                if !roots.is_empty() {
+                    ui.label("Visible roots:");
+                    for root in &roots {
+                        if ui.button(format!("{}  {}", root.name, root.path)).clicked() {
+                            chosen = Some(root.path.clone());
+                        }
+                    }
+                }
+            });
+            self.ugreen_ui.open = open;
+            if root_kind != self.ugreen.root_type() {
+                self.ugreen.set_root_type(root_kind);
+            }
+            if refresh_roots && let Ok(roots) = self.ugreen.roots() {
+                self.ugreen_ui.roots = roots;
+            }
+            if let Some(path) = chosen {
+                self.ugreen_ui.folder = path;
+            }
+            if disconnect {
+                if let Err(e) = self.ugreen.disconnect(&self.bridge) {
+                    self.ugreen_ui.error = Some(e);
+                } else {
+                    self.ugreen_ui.status = "Not connected".into();
+                    self.ugreen_ui.roots.clear();
+                    self.ugreen_ui.folder.clear();
+                }
+            }
+            if connect {
+                self.connect_ugreen();
+            }
+        }
         // Albums found in the chosen destination: adding one restores its edits without
         // copying originals into app storage.
         if !self.destination_albums.is_empty() {

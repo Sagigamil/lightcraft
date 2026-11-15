@@ -30,6 +30,7 @@ egui.workspace = true
 eframe = { workspace = true, features = ["wgpu", "android-native-activity"] }
 android-activity = { version = "=0.6.1", features = ["native-activity"] }
 jni = "=0.21.1"
+lightcraft-ugreen.workspace = true
 
 [dev-dependencies]
 lightcraft-raster.workspace = true
