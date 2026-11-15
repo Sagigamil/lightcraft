@@ -117,6 +117,9 @@ fn run() -> Result<(), Error> {
     println!("session check: ok");
 
     println!("listing {folder} (root_type {root_type})");
+    // UGOS root is often not "/": root entries carry the real absolute path (for example
+    // /volume1/LightCraft or /home/<user>). Resolve a friendly path by name before listing.
+    let folder = resolve_folder(&client, &folder, root_type)?;
     let entries = match client.list_dir(&folder, root_type) {
         Ok(entries) => entries,
         Err(error) => {
@@ -125,8 +128,10 @@ fn run() -> Result<(), Error> {
             for (kind, path) in [(3u32, "/"), (4u32, "/"), (3u32, ""), (4u32, "")] {
                 match client.list_dir(path, kind) {
                     Ok(roots) => {
-                        let names: Vec<&str> = roots.iter().map(|e| e.name.as_str()).collect();
-                        println!("root_type {kind} at {:?}: {names:?}", if path.is_empty() { "" } else { path });
+                        println!("root_type {kind} at {:?}:", if path.is_empty() { "" } else { path });
+                        for root in roots.iter().take(20) {
+                            println!("  {} => {}", root.name, if root.path.is_empty() { "<no path>" } else { &root.path });
+                        }
                     }
                     Err(e) => println!("root_type {kind} at {:?} failed: {e}", if path.is_empty() { "" } else { path }),
                 }
@@ -184,6 +189,28 @@ fn alias_error(error: Error) -> Error {
 /// A LAN address typed where the alias is expected (`192.168.1.5:9443`, `nas.local`).
 fn looks_like_host(value: &str) -> bool {
     (value.contains(':') || value.contains('.')) && !value.contains(char::is_whitespace) && !value.contains('/')
+}
+
+/// Turn `/LightCraft` into the absolute path the NAS reports for that root entry.
+fn resolve_folder(client: &Client, folder: &str, root_type: u32) -> Result<String, Error> {
+    if folder.is_empty() || folder == "/" {
+        return Ok(folder.to_string());
+    }
+    let wanted = folder.rsplit('/').next().unwrap_or(folder);
+    for kind in [root_type, 3, 4] {
+        let roots = match client.list_dir("", kind) {
+            Ok(roots) => roots,
+            Err(_) => continue,
+        };
+        if let Some(entry) = roots.iter().find(|e| e.name.eq_ignore_ascii_case(wanted))
+            && !entry.path.is_empty()
+            && entry.path != folder
+        {
+            println!("resolved {folder} to {}", entry.path);
+            return Ok(entry.path.clone());
+        }
+    }
+    Ok(folder.to_string())
 }
 
 fn join(dir: &str, name: &str) -> String {
