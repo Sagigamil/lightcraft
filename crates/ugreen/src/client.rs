@@ -282,7 +282,8 @@ impl Client {
     pub fn upload(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         let (dir, filename) = split_path(path)?;
         let uuid = format!("{}_1_{}", uuid::Uuid::new_v4(), crypto::md5_hex(bytes));
-        let change_time = 0u64;
+        let change_time =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0);
         let boundary = format!("----LightCraft{}", uuid::Uuid::new_v4());
         let multipart = multipart_body(
             &boundary,
@@ -300,9 +301,10 @@ impl Client {
             ],
             filename,
         );
-        let mut headers = json_headers();
-        headers.push(("Content-Type", format!("multipart/form-data; boundary={boundary}")));
-        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUpload", None, true, Some(&multipart), &headers)?;
+        // Not `json_headers`: two Content-Type headers make UGOS parse the multipart body as JSON.
+        let headers = vec![("Content-Type", format!("multipart/form-data; boundary={boundary}"))];
+        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUpload", None, true, Some(&multipart), &headers)
+            .map_err(|e| Error::Other(format!("upload pre-upload: {e}")))?;
 
         let query = format!(
             "dir={}&uuid={}&filename={}&action_type=0&size={}",
@@ -311,7 +313,8 @@ impl Client {
             crypto::query_escape(filename),
             bytes.len()
         );
-        self.api::<Value>("GET", "/ugreen/v1/filemgr/getUpdateTmpInfo", Some(&query), true, None, &[])?;
+        self.api::<Value>("GET", "/ugreen/v1/filemgr/getUpdateTmpInfo", Some(&query), true, None, &[])
+            .map_err(|e| Error::Other(format!("upload temp info: {e}")))?;
 
         let params = json!({
             "uuid": uuid,
@@ -326,10 +329,9 @@ impl Client {
             "first_request": false,
             "begin_size": 0
         });
-        let mut headers = json_headers();
-        headers.push(("Content-Type", "application/octet-stream".into()));
-        headers.push(("ug-param", serde_json::to_string(&params)?));
-        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUploadV2", Some(""), true, Some(bytes), &headers)?;
+        let headers = vec![("Content-Type", "application/octet-stream".to_string()), ("ug-param", serde_json::to_string(&params)?)];
+        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUploadV2", Some(""), true, Some(bytes), &headers)
+            .map_err(|e| Error::Other(format!("upload data: {e}")))?;
         Ok(())
     }
 
