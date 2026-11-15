@@ -107,8 +107,9 @@ LIGHTCRAFT_UGREEN_PATH=/PhotoBackup \
 cargo run -p lightcraft-ugreen --bin ugreen-probe
 ```
 
-Set `LIGHTCRAFT_UGREEN_URL` instead of the alias for a direct UGOS URL. If OTP
-is required, run once, then rerun with `LIGHTCRAFT_UGREEN_OTP=123456`. The probe
+Run it from an interactive PowerShell/terminal: missing values are prompted for
+and the password/OTP are hidden. For scripts, set `LIGHTCRAFT_UGREEN_URL`
+instead of the alias and `LIGHTCRAFT_UGREEN_OTP=123456` when OTP is required. The probe
 logs in, checks the session, lists the folder, uploads and downloads a small
 test file, verifies SHA-256 and trashes it. Its final JSON report contains no
 password, token, session id or RSA key. The app's UGREENlink destination stays

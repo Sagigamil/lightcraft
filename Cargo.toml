@@ -55,6 +55,8 @@ md-5 = "0.10"
 # UGOS's password and per-request token encryption (PKCS#1 v1.5, pure Rust).
 rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+# Hidden terminal input for the UGOS probe (no password in shell history or logs).
+rpassword = "7"
 libc = "0.2" # dev-only: process CPU time in benches
 dhat = "0.3" # opt-in heap profiling (lightcraft-cli --features dhat-heap); never in default builds
 

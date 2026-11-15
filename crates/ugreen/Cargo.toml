@@ -18,4 +18,5 @@ base64 = { workspace = true }
 md-5 = { workspace = true }
 rsa = { workspace = true }
 rand_core = { workspace = true }
+rpassword = { workspace = true }
 uuid = { workspace = true }

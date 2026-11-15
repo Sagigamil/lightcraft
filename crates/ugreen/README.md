@@ -8,7 +8,9 @@ SDK and observations. This is not affiliated with UGREEN; endpoints can change.
 
 ## Probe
 
-Credentials are read from the environment and never printed:
+Run it from an interactive terminal; missing values are prompted for, and the password/OTP are
+typed hidden (never in shell history). Scripts can supply them through the environment instead.
+Credentials are never printed:
 
 ```text
 LIGHTCRAFT_UGREEN_ALIAS=myalias        # or LIGHTCRAFT_UGREEN_URL=https://nas:9443
@@ -19,8 +21,8 @@ LIGHTCRAFT_UGREEN_ROOT_TYPE=3          # 3 shared, 4 personal
 cargo run -p lightcraft-ugreen --bin ugreen-probe
 ```
 
-If OTP is enabled, the first run exits with `OTP required`; set
-`LIGHTCRAFT_UGREEN_OTP=123456` and run again. The probe:
+If OTP is enabled, the probe prompts for the code after the password (or reads
+`LIGHTCRAFT_UGREEN_OTP` in a script). The non-interactive equivalent is:
 
 1. resolves the UGREENlink alias (or uses the direct URL),
 2. gets the RSA key, encrypts the password and logs in,

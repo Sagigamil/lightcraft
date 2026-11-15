@@ -14,12 +14,48 @@
 //! If the account uses OTP, the first run stops with `OTP required`; set
 //! `LIGHTCRAFT_UGREEN_OTP=123456` and run it again. The probe lists the folder, uploads one small
 //! file, downloads it, verifies SHA-256, and moves the test file to the NAS recycle bin.
+use std::io::{IsTerminal, Write};
+
 use lightcraft_ugreen::{Client, Error, Login};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+fn prompt(label: &str) -> Result<String, Error> {
+    eprint!("{label}");
+    std::io::stderr().flush().map_err(|e| Error::Other(e.to_string()))?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| Error::Other(e.to_string()))?;
+    Ok(line.trim().to_string())
+}
+
+/// Environment first (scripts), then a visible terminal prompt for non-secret values.
+fn required(name: &str, label: &str) -> Result<String, Error> {
+    if let Some(value) = env(name) {
+        return Ok(value);
+    }
+    if !interactive() {
+        return Err(Error::Other(format!("set {name} (no terminal to prompt)")));
+    }
+    prompt(label)
+}
+
+/// Passwords and OTP codes are hidden, and never read from shell arguments.
+fn secret(name: &str, label: &str) -> Result<String, Error> {
+    if let Some(value) = env(name) {
+        return Ok(value);
+    }
+    if !interactive() {
+        return Err(Error::Other(format!("set {name} (no terminal to prompt)")));
+    }
+    rpassword::prompt_password(label).map_err(|e| Error::Other(format!("{label}: {e}")))
 }
 
 fn main() {
@@ -35,8 +71,8 @@ fn main() {
 fn run() -> Result<(), Error> {
     let alias = env("LIGHTCRAFT_UGREEN_ALIAS");
     let url = env("LIGHTCRAFT_UGREEN_URL");
-    let username = env("LIGHTCRAFT_UGREEN_USER").ok_or_else(|| Error::Other("set LIGHTCRAFT_UGREEN_USER".into()))?;
-    let password = env("LIGHTCRAFT_UGREEN_PASS").ok_or_else(|| Error::Other("set LIGHTCRAFT_UGREEN_PASS".into()))?;
+    let username = required("LIGHTCRAFT_UGREEN_USER", "UGOS username: ")?;
+    let password = secret("LIGHTCRAFT_UGREEN_PASS", "UGOS password (hidden): ")?;
     let folder = env("LIGHTCRAFT_UGREEN_PATH").unwrap_or_else(|| "/".into());
     let root_type = env("LIGHTCRAFT_UGREEN_ROOT_TYPE").and_then(|v| v.parse().ok()).unwrap_or(3u32);
     let base = match (url, alias) {
@@ -45,19 +81,25 @@ fn run() -> Result<(), Error> {
             println!("resolving UGREENlink alias {}", alias);
             Client::resolve_alias(&alias)?
         }
-        (None, None) => return Err(Error::Other("set LIGHTCRAFT_UGREEN_URL or LIGHTCRAFT_UGREEN_ALIAS".into())),
+        (None, None) => {
+            let value = required("LIGHTCRAFT_UGREEN_ALIAS", "UGREENlink alias or UGOS URL: ")?;
+            if value.starts_with("http://") || value.starts_with("https://") {
+                value
+            } else {
+                println!("resolving UGREENlink alias {}", value);
+                Client::resolve_alias(&value)?
+            }
+        }
     };
     println!("UGOS base: {}", base);
 
     let mut client = Client::new(&base)?;
     let mut login = client.login(&username, &password, true)?;
     if let Login::CodeRequired { token_id, urgent_email, .. } = &login {
-        let code = env("LIGHTCRAFT_UGREEN_OTP").ok_or_else(|| {
-            Error::Other(format!(
-                "OTP required (sent to {}) — set LIGHTCRAFT_UGREEN_OTP and run again",
-                urgent_email.as_deref().unwrap_or("the configured device")
-            ))
-        })?;
+        let code = secret(
+            "LIGHTCRAFT_UGREEN_OTP",
+            &format!("OTP sent to {} (hidden, or set LIGHTCRAFT_UGREEN_OTP): ", urgent_email.as_deref().unwrap_or("the configured device")),
+        )?;
         login = client.verify_code(token_id, &code, true)?;
     }
     let session = match login {
