@@ -1,0 +1,606 @@
+//! UGOS Pro / UGREENlink client. One HTTPS request per connection; no credentials are kept
+//! after login unless the caller explicitly stores the returned `Session`.
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use lightcraft_fetch::http::{self, Limits, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::crypto;
+
+/// Most JSON accepted from one API response.
+const MAX_JSON: u64 = 16 * 1024 * 1024;
+/// Most file bytes one download reads (the probe and the first integration use this bound).
+pub const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Http(#[from] http::HttpError),
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("UGOS API {code}: {msg}")]
+    Api { code: i64, msg: String },
+    #[error("{0}")]
+    Other(String),
+}
+
+/// A keepalive session: the only credential worth persisting, and only in the app's private
+/// storage/Keystore. `token` is sent encrypted with `public_key` on every request.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub token_id: String,
+    pub token: String,
+    pub uid: u64,
+    pub public_key: String,
+    pub keepalive: bool,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("token_id", &self.token_id)
+            .field("token", &"<redacted>")
+            .field("uid", &self.uid)
+            .field("public_key", &"<redacted>")
+            .field("keepalive", &self.keepalive)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrustInfo {
+    pub client_type: String,
+    pub system: String,
+    pub dev_name: String,
+}
+
+impl Default for TrustInfo {
+    fn default() -> Self {
+        Self { client_type: "sdk".into(), system: std::env::consts::OS.into(), dev_name: "lightcraft-ugreen".into() }
+    }
+}
+
+/// What a login returned: a usable session, or an OTP challenge that must be answered.
+#[derive(Clone, Debug)]
+pub enum Login {
+    Success(Session),
+    CodeRequired { token_id: String, uid: Option<u64>, urgent_email: Option<String>, data: Value },
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub mtime: f64,
+    pub is_dir: bool,
+}
+
+struct Reply {
+    rsa_token: Option<String>,
+    body: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    code: i64,
+    #[serde(default)]
+    msg: Option<String>,
+    data: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct ListData {
+    #[serde(default)]
+    right_files: Option<FileList>,
+}
+
+#[derive(Deserialize)]
+struct FileList {
+    #[serde(default)]
+    files: Option<Vec<RawEntry>>,
+}
+
+#[derive(Deserialize)]
+struct RawEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    mtime: f64,
+    #[serde(default)]
+    file_type: i64,
+}
+
+#[derive(Deserialize)]
+struct DownloadToken {
+    #[serde(default)]
+    dl_url: String,
+}
+
+pub struct Client {
+    base: Url,
+    session: Option<Session>,
+    trust: TrustInfo,
+    cancel: AtomicBool,
+    connect: Duration,
+    stall: Duration,
+}
+
+impl Client {
+    /// A client for a direct UGOS base URL (`https://nas.example:9443` or `http://192.168.1.2`).
+    pub fn new(base_url: &str) -> Result<Self, Error> {
+        Ok(Self {
+            base: Url::parse(base_url).map_err(Error::Http)?,
+            session: None,
+            trust: TrustInfo::default(),
+            cancel: AtomicBool::new(false),
+            connect: Duration::from_secs(15),
+            stall: Duration::from_secs(30),
+        })
+    }
+
+    /// Resolve a UGREENlink alias with the public relay lookup. The result is a base URL.
+    pub fn resolve_alias(alias: &str) -> Result<String, Error> {
+        let url = Url::parse("https://api.ugnas.com/api/p2p/v2/ta/nodeInfo/byAlias").map_err(Error::Http)?;
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { connect: Duration::from_secs(15), stall: Duration::from_secs(30), cancel: &cancel };
+        let body = serde_json::to_vec(&json!({ "alias": alias.trim() }))?;
+        let mut response = http::post(&url, &json_headers(), &body, &limits).map_err(Error::Http)?;
+        let bytes = read_body(&mut response, MAX_JSON, &limits)?;
+        let envelope: Envelope<Value> = serde_json::from_slice(&bytes)?;
+        let data = envelope_data(envelope, "UGREENlink lookup")?;
+        let relay =
+            data.get("relayDomain").and_then(Value::as_str).ok_or_else(|| Error::Other("UGREENlink lookup did not return relayDomain".into()))?;
+        Ok(format!("https://{}.{}", alias.trim(), relay))
+    }
+
+    pub fn set_trust(&mut self, trust: TrustInfo) {
+        self.trust = trust;
+    }
+
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+
+    pub fn restore(&mut self, session: Session) {
+        self.session = Some(session);
+    }
+
+    pub fn logout(&mut self) {
+        self.session = None;
+    }
+
+    /// Get the RSA key, encrypt the password, and exchange it for a session or an OTP challenge.
+    pub fn login(&mut self, username: &str, password: &str, keepalive: bool) -> Result<Login, Error> {
+        let body = serde_json::to_vec(&json!({ "username": username }))?;
+        let reply = self.call("POST", "/ugreen/v1/verify/check", None, false, Some(&body), &json_headers())?;
+        let key = reply.rsa_token.ok_or_else(|| Error::Other("the server returned no x-rsa-token".into()))?;
+        let encrypted = crypto::encrypt_base64(password, &key)?;
+        let body = serde_json::to_vec(&json!({
+            "username": username,
+            "password": encrypted,
+            "otp": true,
+            "keepalive": keepalive,
+            "is_simple": true
+        }))?;
+        let data = self.api_value("POST", "/ugreen/v1/verify/login", None, false, Some(&body), &json_headers())?;
+        self.login_from_data(data, keepalive)
+    }
+
+    /// Answer an OTP challenge from [`Client::login`] or [`Client::login_from_data`].
+    pub fn verify_code(&mut self, token_id: &str, code: &str, trust: bool) -> Result<Login, Error> {
+        let body = serde_json::to_vec(&json!({
+            "code": code,
+            "type": 1,
+            "token_id": token_id,
+            "trust_info": self.trust,
+            "trust": trust
+        }))?;
+        let data = self.api_value("POST", "/ugreen/v1/verify/code/login", None, false, Some(&body), &json_headers())?;
+        self.login_from_data(data, true)
+    }
+
+    fn login_from_data(&mut self, data: Value, keepalive: bool) -> Result<Login, Error> {
+        if let (Some(token), Some(public_key)) = (data.get("token").and_then(Value::as_str), data.get("public_key").and_then(Value::as_str)) {
+            let session = Session {
+                token_id: data.get("token_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                token: token.to_string(),
+                uid: data.get("uid").and_then(Value::as_u64).unwrap_or(0),
+                public_key: public_key.to_string(),
+                keepalive,
+            };
+            self.session = Some(session.clone());
+            return Ok(Login::Success(session));
+        }
+        if let Some(token_id) = data.get("token_id").and_then(Value::as_str) {
+            return Ok(Login::CodeRequired {
+                token_id: token_id.to_string(),
+                uid: data.get("uid").and_then(Value::as_u64),
+                urgent_email: data.get("urgent_email").and_then(Value::as_str).map(str::to_string),
+                data,
+            });
+        }
+        Err(Error::Other("the login response had neither a session nor an OTP challenge".into()))
+    }
+
+    /// `GET /ugreen/v1/verify/is_login`.
+    pub fn check_login(&self) -> Result<bool, Error> {
+        let reply = self.call("GET", "/ugreen/v1/verify/is_login", None, true, None, &[])?;
+        let envelope: Envelope<Value> = serde_json::from_slice(&reply.body)?;
+        Ok(envelope.code == 200)
+    }
+
+    /// List a directory. `path` is a POSIX path; `root_type` 3 = shared, 4 = personal.
+    pub fn list_dir(&self, path: &str, root_type: u32) -> Result<Vec<Entry>, Error> {
+        let body = serde_json::to_vec(&json!({
+            "path": path,
+            "limit": 2000,
+            "page": 1,
+            "is_shield_recycle": false,
+            "data_type": 0,
+            "left_no_page_show": false,
+            "left_count": 5000,
+            "sort_type": 1,
+            "reverse": false,
+            "permission": 4,
+            "root_type": root_type
+        }))?;
+        let data: ListData = self.api("POST", "/ugreen/v2/filemgr/getDirFileListV2", None, true, Some(&body), &json_headers())?;
+        let files = data.right_files.and_then(|f| f.files).unwrap_or_default();
+        Ok(files.into_iter().map(|e| Entry { name: e.name, path: e.path, size: e.size, mtime: e.mtime, is_dir: e.file_type == 1 }).collect())
+    }
+
+    pub fn mkdir(&self, path: &str, recursive: bool) -> Result<(), Error> {
+        let body = serde_json::to_vec(&json!({ "path": path, "no_recursive_creation": !recursive }))?;
+        self.api::<Value>("POST", "/ugreen/v2/filemgr/createFolder", None, true, Some(&body), &json_headers())?;
+        Ok(())
+    }
+
+    /// Three-step upload: pre-upload metadata, temp-info confirmation, then the raw bytes.
+    pub fn upload(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        let (dir, filename) = split_path(path)?;
+        let uuid = format!("{}_1_{}", uuid::Uuid::new_v4(), crypto::md5_hex(bytes));
+        let change_time = 0u64;
+        let boundary = format!("----LightCraft{}", uuid::Uuid::new_v4());
+        let multipart = multipart_body(
+            &boundary,
+            &[
+                ("uuid", uuid.as_str()),
+                ("dir", dir),
+                ("action_type", "0"),
+                ("size", &bytes.len().to_string()),
+                ("begin_size", "0"),
+                ("current_size", "0"),
+                ("change_time", &change_time.to_string()),
+                ("filename", filename),
+                ("resume", "true"),
+                ("first_request", "true"),
+            ],
+            filename,
+        );
+        let mut headers = json_headers();
+        headers.push(("Content-Type", format!("multipart/form-data; boundary={boundary}")));
+        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUpload", None, true, Some(&multipart), &headers)?;
+
+        let query = format!(
+            "dir={}&uuid={}&filename={}&action_type=0&size={}",
+            crypto::query_escape(dir),
+            crypto::query_escape(&uuid),
+            crypto::query_escape(filename),
+            bytes.len()
+        );
+        self.api::<Value>("GET", "/ugreen/v1/filemgr/getUpdateTmpInfo", Some(&query), true, None, &[])?;
+
+        let params = json!({
+            "uuid": uuid,
+            "file_name": crypto::query_escape(filename),
+            "action_type": 0,
+            "size": bytes.len(),
+            "current_size": bytes.len(),
+            "resume": true,
+            "dir": crypto::query_escape(dir),
+            "change_time": change_time,
+            "is_live_photo": false,
+            "first_request": false,
+            "begin_size": 0
+        });
+        let mut headers = json_headers();
+        headers.push(("Content-Type", "application/octet-stream".into()));
+        headers.push(("ug-param", serde_json::to_string(&params)?));
+        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUploadV2", Some(""), true, Some(bytes), &headers)?;
+        Ok(())
+    }
+
+    /// Permission detection + download token + the file bytes.
+    pub fn download(&self, path: &str) -> Result<Vec<u8>, Error> {
+        self.download_limited(path, MAX_DOWNLOAD)
+    }
+
+    pub fn download_limited(&self, path: &str, max: u64) -> Result<Vec<u8>, Error> {
+        let body = serde_json::to_vec(&json!({ "paths": [path], "type": 4, "intranet_share_id": 0 }))?;
+        self.api::<Value>("POST", "/ugreen/v1/filemgr/detectionPermissions", None, true, Some(&body), &json_headers())?;
+        let query = format!("paths={}&intranet_share_id=0&coding=true", crypto::query_escape(path));
+        let token: DownloadToken = self.api("GET", "/ugreen/v2/filemgr/getDownloadToken", Some(&query), true, None, &[])?;
+        if token.dl_url.is_empty() {
+            return Err(Error::Other("the download token response had no dl_url".into()));
+        }
+        let url = if token.dl_url.starts_with("http://") || token.dl_url.starts_with("https://") {
+            Url::parse(&token.dl_url).map_err(Error::Http)?
+        } else {
+            self.base.join(&token.dl_url).map_err(Error::Http)?
+        };
+        let mut headers = self.auth_headers()?;
+        headers.push(("Referer", url.display()));
+        let limits = self.limits();
+        let mut response = http::get(&url, &headers, &limits).map_err(Error::Http)?;
+        read_body(&mut response, max, &limits)
+    }
+
+    /// Soft-delete (UGOS recycle bin).
+    pub fn trash(&self, path: &str) -> Result<(), Error> {
+        let body = serde_json::to_vec(&json!({ "paths": [path], "forever": false }))?;
+        self.api::<Value>("POST", "/ugreen/v2/filemgr/delPaths", None, true, Some(&body), &json_headers())?;
+        Ok(())
+    }
+
+    fn limits(&self) -> Limits<'_> {
+        Limits { connect: self.connect, stall: self.stall, cancel: &self.cancel }
+    }
+
+    fn auth_headers(&self) -> Result<Vec<(&'static str, String)>, Error> {
+        let session = self.session.as_ref().ok_or_else(|| Error::Other("not logged in".into()))?;
+        let token = crypto::encrypt_base64(&session.token, &session.public_key)?;
+        Ok(vec![("x-ugreen-security-key", session.token_id.clone()), ("x-ugreen-token", token)])
+    }
+
+    fn url(&self, path: &str, query: Option<&str>) -> Result<Url, Error> {
+        let base = self.base.path.trim_end_matches('/');
+        let full = match query {
+            Some(q) => format!("{base}{path}?{q}"),
+            None => format!("{base}{path}"),
+        };
+        Ok(Url { tls: self.base.tls, host: self.base.host.clone(), port: self.base.port, path: full })
+    }
+
+    fn call(&self, method: &str, path: &str, query: Option<&str>, auth: bool, body: Option<&[u8]>, extra: &[(&str, String)]) -> Result<Reply, Error> {
+        let url = self.url(path, query)?;
+        let mut headers = if auth { self.auth_headers()? } else { Vec::new() };
+        headers.extend(extra.iter().map(|(k, v)| (*k, v.clone())));
+        let limits = self.limits();
+        let mut response = if method == "GET" {
+            http::get(&url, &headers, &limits).map_err(Error::Http)?
+        } else {
+            let body = body.ok_or_else(|| Error::Other(format!("{method} needs a body")))?;
+            http::post(&url, &headers, body, &limits).map_err(Error::Http)?
+        };
+        if !(200..300).contains(&response.status) {
+            return Err(Error::Other(format!("HTTP {} from {}", response.status, url.display())));
+        }
+        let rsa_token = response.header("x-rsa-token").map(str::to_string);
+        let body = read_body(&mut response, MAX_JSON, &limits)?;
+        Ok(Reply { rsa_token, body })
+    }
+
+    fn api<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        auth: bool,
+        body: Option<&[u8]>,
+        extra: &[(&str, String)],
+    ) -> Result<T, Error> {
+        let reply = self.call(method, path, query, auth, body, extra)?;
+        let envelope: Envelope<T> = serde_json::from_slice(&reply.body)?;
+        envelope_data(envelope, path)
+    }
+
+    fn api_value(
+        &self,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        auth: bool,
+        body: Option<&[u8]>,
+        extra: &[(&str, String)],
+    ) -> Result<Value, Error> {
+        self.api(method, path, query, auth, body, extra)
+    }
+}
+
+fn envelope_data<T>(envelope: Envelope<T>, context: &str) -> Result<T, Error> {
+    if envelope.code != 200 {
+        return Err(Error::Api { code: envelope.code, msg: envelope.msg.unwrap_or_else(|| context.into()) });
+    }
+    envelope.data.ok_or_else(|| Error::Other(format!("{context} returned no data")))
+}
+
+fn json_headers() -> Vec<(&'static str, String)> {
+    vec![("Content-Type", "application/json".into())]
+}
+
+fn read_body(response: &mut http::Response, max: u64, limits: &Limits<'_>) -> Result<Vec<u8>, Error> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = response.read(&mut buf, limits).map_err(Error::Http)?;
+        if n == 0 {
+            break;
+        }
+        let n = u64::try_from(n).map_err(|_| Error::Other("invalid read length".into()))?;
+        if body.len().saturating_add(n as usize) > max as usize {
+            return Err(Error::Other(format!("response exceeds {max} bytes")));
+        }
+        let chunk = buf.get(..n as usize).ok_or_else(|| Error::Other("invalid read buffer".into()))?;
+        body.extend_from_slice(chunk);
+    }
+    Ok(body)
+}
+
+fn split_path(path: &str) -> Result<(&str, &str), Error> {
+    if path.ends_with('/') {
+        return Err(Error::Other(format!("remote path must include a file name: {path}")));
+    }
+    let normalized = path.trim_end_matches('/');
+    let separator = normalized.rfind('/');
+    let filename = separator.map_or(normalized, |i| normalized.get(i + 1..).unwrap_or_default());
+    let dir = match separator {
+        None | Some(0) => "/",
+        Some(i) => normalized.get(..i).unwrap_or("/"),
+    };
+    if filename.is_empty() {
+        return Err(Error::Other(format!("remote path must include a file name: {path}")));
+    }
+    Ok((dir, filename))
+}
+
+fn multipart_body(boundary: &str, fields: &[(&str, &str)], filename: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, value) in fields {
+        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+    }
+    let safe_name = filename.replace('"', "%22");
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use rand_core::OsRng;
+    use rsa::pkcs8::EncodePublicKey;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A tiny local UGOS stand-in: the RSA query, login, session check and one directory listing.
+    fn serve(key: &str) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = key.to_string();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = socket.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = find(&request, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_string();
+                        let length =
+                            head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        while request.len() < end + 4 + length {
+                            let n = socket.read(&mut buf).unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            request.extend_from_slice(&buf[..n]);
+                        }
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&request).to_string();
+                let line = head.lines().next().unwrap_or_default().to_string();
+                let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                seen.push(line);
+                let (ct, body, extra) = match path.as_str() {
+                    "/ugreen/v1/verify/check" => ("application/json", r#"{"code":200,"data":{}}"#.to_string(), format!("x-rsa-token: {key}\r\n")),
+                    "/ugreen/v1/verify/login" => (
+                        "application/json",
+                        format!(r#"{{"code":200,"data":{{"token_id":"tid","token":"tok","uid":7,"public_key":"{key}"}}}}"#),
+                        String::new(),
+                    ),
+                    "/ugreen/v1/verify/is_login" => ("application/json", r#"{"code":200,"data":{}}"#.to_string(), String::new()),
+                    "/ugreen/v2/filemgr/getDirFileListV2" => (
+                        "application/json",
+                        r#"{"code":200,"data":{"right_files":{"files":[{"name":"Keep","path":"/Keep","size":12,"mtime":1.5,"file_type":1}]}}}"#
+                            .to_string(),
+                        String::new(),
+                    ),
+                    other => ("application/json", format!(r#"{{"code":404,"msg":"no mock for {other}"}}"#), String::new()),
+                };
+                let response =
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+            seen
+        });
+        (format!("http://127.0.0.1:{}", address.port()), handle)
+    }
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    #[test]
+    fn login_session_check_and_listing_use_the_documented_flow() {
+        let mut rng = OsRng;
+        let private = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let public = rsa::RsaPublicKey::from(&private);
+        let pem = public.to_public_key_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+        let key = STANDARD.encode(pem.as_bytes());
+        let (url, server) = serve(&key);
+        let mut client = Client::new(&url).unwrap();
+        match client.login("probe", "secret", true).unwrap() {
+            Login::Success(session) => {
+                assert_eq!((session.uid, session.token_id.as_str(), session.keepalive), (7, "tid", true));
+            }
+            Login::CodeRequired { .. } => panic!("the mock returned a session"),
+        }
+        assert!(client.check_login().unwrap());
+        let entries = client.list_dir("/", 3).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].name.as_str(), entries[0].is_dir), ("Keep", true));
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen[0].starts_with("POST /ugreen/v1/verify/check "));
+        assert!(seen[1].starts_with("POST /ugreen/v1/verify/login "));
+        assert!(seen[2].starts_with("GET /ugreen/v1/verify/is_login "));
+        assert!(seen[3].starts_with("POST /ugreen/v2/filemgr/getDirFileListV2 "));
+    }
+
+    #[test]
+    fn splits_remote_paths_without_escaping_the_root() {
+        assert_eq!(split_path("/Photos/a.jpg").unwrap(), ("/Photos", "a.jpg"));
+        assert_eq!(split_path("a.jpg").unwrap(), ("/", "a.jpg"));
+        assert!(split_path("/").is_err());
+        assert!(split_path("/Photos/").is_err());
+    }
+
+    #[test]
+    fn multipart_has_every_field_and_closes() {
+        let body = multipart_body("B", &[("uuid", "u"), ("dir", "/Photos")], "a.jpg");
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("name=\"uuid\"\r\n\r\nu\r\n"));
+        assert!(text.contains("name=\"dir\"\r\n\r\n/Photos\r\n"));
+        assert!(text.contains("filename=\"a.jpg\""));
+        assert!(text.ends_with("--B--\r\n"));
+    }
+
+    #[test]
+    fn api_endpoints_are_rooted_at_the_base_url() {
+        let client = Client::new("https://nas.example:9443").unwrap();
+        assert_eq!(client.url("/ugreen/v1/verify/is_login", None).unwrap().path, "/ugreen/v1/verify/is_login");
+        assert_eq!(client.url("/x", Some("a=1")).unwrap().path, "/x?a=1");
+    }
+}

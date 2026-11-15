@@ -30,6 +30,7 @@ lightcraft-engine = { path = "crates/engine" }
 lightcraft-ui-egui = { path = "crates/ui-egui" }
 lightcraft-mcp = { path = "crates/mcp" }
 lightcraft-fetch = { path = "crates/fetch" }
+lightcraft-ugreen = { path = "crates/ugreen" }
 lightcraft-segment = { path = "crates/segment" }
 
 # foundation
@@ -49,6 +50,11 @@ siphasher = "1"
 # Portable destination albums: immutable UUID identities and verified content hashes.
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+base64 = "0.22"
+md-5 = "0.10"
+# UGOS's password and per-request token encryption (PKCS#1 v1.5, pure Rust).
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 libc = "0.2" # dev-only: process CPU time in benches
 dhat = "0.3" # opt-in heap profiling (lightcraft-cli --features dhat-heap); never in default builds
 

@@ -95,9 +95,28 @@ when the reader is dropped. The toolbar adds **Sync Album** (picks the
 destination root, creates a safe album folder and syncs the open album) and
 **Add Album from Destination** (discovers `album.json` files and offers them).
 
+## UGREENlink probe
+
+`crates/ugreen` now contains the pure-Rust UGOS client and a local probe:
+
+```text
+LIGHTCRAFT_UGREEN_ALIAS=myalias \
+LIGHTCRAFT_UGREEN_USER=probe \
+LIGHTCRAFT_UGREEN_PASS=... \
+LIGHTCRAFT_UGREEN_PATH=/PhotoBackup \
+cargo run -p lightcraft-ugreen --bin ugreen-probe
+```
+
+Set `LIGHTCRAFT_UGREEN_URL` instead of the alias for a direct UGOS URL. If OTP
+is required, run once, then rerun with `LIGHTCRAFT_UGREEN_OTP=123456`. The probe
+logs in, checks the session, lists the folder, uploads and downloads a small
+test file, verifies SHA-256 and trashes it. Its final JSON report contains no
+password, token, session id or RSA key. The app's UGREENlink destination stays
+gated until that live probe passes.
+
 ## Known limits in this build
 
-- UGREENlink is not implemented (gated by design).
+- UGREENlink is not wired into the app yet; only the Rust probe is implemented (gated by design).
 - Android runs `destination.sync` on the UI thread; a large album blocks until
   it finishes. The engine commands are synchronous by design so a host can move
   them to a worker.

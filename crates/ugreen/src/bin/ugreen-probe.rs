@@ -1,0 +1,125 @@
+//! A local UGOS/UGREENlink reachability probe.
+//!
+//! Credentials come from the environment, never from arguments, files in the repository, or this
+//! output. Use it before enabling the NAS destination in the app:
+//!
+//! ```text
+//! LIGHTCRAFT_UGREEN_ALIAS=myalias \        # or LIGHTCRAFT_UGREEN_URL=https://nas:9443
+//! LIGHTCRAFT_UGREEN_USER=probe \
+//! LIGHTCRAFT_UGREEN_PASS=... \
+//! LIGHTCRAFT_UGREEN_PATH=/PhotoBackup \
+//! cargo run -p lightcraft-ugreen --bin ugreen-probe
+//! ```
+//!
+//! If the account uses OTP, the first run stops with `OTP required`; set
+//! `LIGHTCRAFT_UGREEN_OTP=123456` and run it again. The probe lists the folder, uploads one small
+//! file, downloads it, verifies SHA-256, and moves the test file to the NAS recycle bin.
+use lightcraft_ugreen::{Client, Error, Login};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn main() {
+    match run() {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("ugreen probe: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run() -> Result<(), Error> {
+    let alias = env("LIGHTCRAFT_UGREEN_ALIAS");
+    let url = env("LIGHTCRAFT_UGREEN_URL");
+    let username = env("LIGHTCRAFT_UGREEN_USER").ok_or_else(|| Error::Other("set LIGHTCRAFT_UGREEN_USER".into()))?;
+    let password = env("LIGHTCRAFT_UGREEN_PASS").ok_or_else(|| Error::Other("set LIGHTCRAFT_UGREEN_PASS".into()))?;
+    let folder = env("LIGHTCRAFT_UGREEN_PATH").unwrap_or_else(|| "/".into());
+    let root_type = env("LIGHTCRAFT_UGREEN_ROOT_TYPE").and_then(|v| v.parse().ok()).unwrap_or(3u32);
+    let base = match (url, alias) {
+        (Some(url), _) => url,
+        (None, Some(alias)) => {
+            println!("resolving UGREENlink alias {}", alias);
+            Client::resolve_alias(&alias)?
+        }
+        (None, None) => return Err(Error::Other("set LIGHTCRAFT_UGREEN_URL or LIGHTCRAFT_UGREEN_ALIAS".into())),
+    };
+    println!("UGOS base: {}", base);
+
+    let mut client = Client::new(&base)?;
+    let mut login = client.login(&username, &password, true)?;
+    if let Login::CodeRequired { token_id, urgent_email, .. } = &login {
+        let code = env("LIGHTCRAFT_UGREEN_OTP").ok_or_else(|| {
+            Error::Other(format!(
+                "OTP required (sent to {}) — set LIGHTCRAFT_UGREEN_OTP and run again",
+                urgent_email.as_deref().unwrap_or("the configured device")
+            ))
+        })?;
+        login = client.verify_code(token_id, &code, true)?;
+    }
+    let session = match login {
+        Login::Success(session) => session,
+        Login::CodeRequired { .. } => return Err(Error::Other("login still requires a code".into())),
+    };
+    println!("login: ok, uid={}, keepalive={}", session.uid, session.keepalive);
+    if !client.check_login()? {
+        return Err(Error::Other("login succeeded but /is_login rejected the session".into()));
+    }
+    println!("session check: ok");
+
+    let entries = client.list_dir(&folder, root_type)?;
+    println!("list {folder}: {} entries", entries.len());
+    for entry in entries.iter().take(5) {
+        println!("  {} {} ({} bytes)", if entry.is_dir { "dir " } else { "file" }, entry.name, entry.size);
+    }
+
+    let id = uuid::Uuid::new_v4();
+    let remote = join(&folder, &format!("lightcraft-probe-{id}.bin"));
+    let payload = format!("LightCraft UGOS probe {id}\n").into_bytes();
+    let expected = hex(&Sha256::digest(&payload));
+    println!("upload {} ({} bytes)", remote, payload.len());
+    client.upload(&remote, &payload)?;
+    let downloaded = client.download(&remote)?;
+    let actual = hex(&Sha256::digest(&downloaded));
+    if downloaded != payload {
+        return Err(Error::Other(format!("download differs: expected {expected}, got {actual}")));
+    }
+    println!("download: ok, SHA-256 {actual}");
+    client.trash(&remote)?;
+    println!("probe: ok (test file moved to the recycle bin)");
+
+    // A tiny report a user can paste without exposing credentials or session tokens.
+    println!(
+        "{}",
+        json!({
+            "ok": true,
+            "alias": env("LIGHTCRAFT_UGREEN_ALIAS"),
+            "base_host": base_host(&base),
+            "folder": folder,
+            "entries": entries.len(),
+            "uploaded_bytes": payload.len(),
+            "sha256": actual
+        })
+    );
+    Ok(())
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() || dir == "/" { format!("/{name}") } else { format!("{}/{}", dir.trim_end_matches('/'), name) }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn base_host(base: &str) -> String {
+    let without_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
+    without_scheme.split('/').next().unwrap_or(without_scheme).to_string()
+}
