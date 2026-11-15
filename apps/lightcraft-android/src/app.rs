@@ -81,6 +81,13 @@ struct SyncProgress {
 }
 
 #[derive(Default)]
+struct NotifySample {
+    bytes: u64,
+    at: Option<Instant>,
+    rate: f64,
+}
+
+#[derive(Default)]
 struct UgreenUi {
     open: bool,
     alias: String,
@@ -696,22 +703,59 @@ impl App {
         self.speed_bytes = 0;
         self.speed_at = Instant::now();
         self.speed = 0.0;
+        // Keep the process alive while the screen is locked or the app is backgrounded. The
+        // service only provides lifetime/locks and the notification; the Rust worker does the work.
+        let total: u64 = job.photos.iter().map(|p| p.file_size).sum();
+        let service_title = format!("Syncing {name}");
+        let _ = self.bridge.call(json!({"op":"syncServiceStart", "title": service_title.clone(), "total": total}));
+        let notify_bridge = self.bridge.clone();
+        let notify_title = service_title;
+        let notify_sample = Arc::new(std::sync::Mutex::new(NotifySample::default()));
         let progress = Arc::new(SyncProgress::default());
         let worker_progress = progress.clone();
         let (tx, rx) = channel();
         std::thread::Builder::new()
             .name("ugreen-sync".into())
             .spawn(move || {
+                let service_stop = notify_bridge.clone();
                 let result = job.run_with_progress(&io, &|p| {
                     worker_progress.completed.store(p.completed_bytes, Ordering::Relaxed);
                     worker_progress.total.store(p.total_bytes, Ordering::Relaxed);
                     worker_progress.files.store(p.files, Ordering::Relaxed);
                     worker_progress.total_files.store(p.total_files, Ordering::Relaxed);
                     worker_progress.stage.store(u64::from(p.stage), Ordering::Relaxed);
+                    // One notification update per second, with the upload rate.
+                    let Ok(mut sample) = notify_sample.lock() else { return };
+                    let now = Instant::now();
+                    let uploaded = lightcraft_ugreen::upload_bytes();
+                    let elapsed = sample.at.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
+                    let mut update = sample.at.is_none();
+                    if elapsed >= 1.0 {
+                        let instant = uploaded.saturating_sub(sample.bytes) as f64 / elapsed;
+                        sample.rate = if sample.rate <= 0.0 { instant } else { sample.rate * 0.4 + instant * 0.6 };
+                        sample.bytes = uploaded;
+                        sample.at = Some(now);
+                        update = true;
+                    }
+                    let rate = sample.rate;
+                    drop(sample);
+                    if update {
+                        let _ = notify_bridge.call(json!({
+                            "op": "syncServiceUpdate",
+                            "title": notify_title,
+                            "completed": p.completed_bytes,
+                            "total": p.total_bytes,
+                            "speed": rate
+                        }));
+                    }
                 });
+                let _ = service_stop.call(json!({"op":"syncServiceStop"}));
                 let _ = tx.send(SyncOutcome { album: id, result });
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let _ = self.bridge.call(json!({"op":"syncServiceStop"}));
+                e.to_string()
+            })?;
         self.sync_rx = Some(rx);
         self.sync_album = Some(id);
         self.sync_progress = Some(progress);
@@ -894,6 +938,7 @@ impl App {
                 self.sync_rx = None;
                 self.sync_album = None;
                 self.sync_progress = None;
+                let _ = self.bridge.call(json!({"op":"syncServiceStop"}));
                 self.inner.toast_error(ctx, "The sync worker stopped unexpectedly; retry the sync");
                 self.start_next_queued_sync(ctx);
                 None
@@ -904,6 +949,7 @@ impl App {
             self.sync_rx = None;
             self.sync_album = None;
             self.sync_progress = None;
+            let _ = self.bridge.call(json!({"op":"syncServiceStop"}));
             match outcome.result {
                 Ok(result) => match self.inner.session.destination_apply(lightcraft_catalog::AlbumId(outcome.album), result) {
                     Ok(v) => {

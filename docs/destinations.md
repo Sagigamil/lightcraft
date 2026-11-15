@@ -157,6 +157,12 @@ The manifest now requests `android.permission.INTERNET`.
 - The Android sync strip shows a live upload rate (`↑ MB/s`) next to the progress
   bar. It measures successful 1 MiB slices, so it falls to 0 while the readback
   SHA-256 verification is downloading the files.
+- A running sync owns an Android `dataSync` foreground service with a partial wake
+  lock and a high-performance Wi-Fi lock, plus an ongoing notification with the
+  album, progress and upload rate. The sync therefore continues with the screen
+  locked or the app in the background. The service stops when the worker finishes.
+  A process kill still loses the in-memory result (retry reuses the uploaded
+  objects); Android 15 caps `dataSync` foreground services at six hours per day.
 - The Android destination readback path is capped at 512 MiB per stream (the
   same materialization cap as source reads); a larger video cannot sync yet.
 - An interrupted write leaves a partial object at an immutable path; the next

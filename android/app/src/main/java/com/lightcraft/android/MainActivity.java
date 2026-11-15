@@ -3,6 +3,8 @@ package com.lightcraft.android;
 import android.app.NativeActivity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.Manifest;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -50,6 +52,11 @@ public final class MainActivity extends NativeActivity {
         File[] stale = getCacheDir().listFiles((dir, name) -> name.startsWith("source-") && name.endsWith(".bin"));
         if (stale != null) for (File file : stale) file.delete();
         super.onCreate(state);
+        // A sync runs in a dataSync foreground service; ask once so its progress is visible.
+        if (android.os.Build.VERSION.SDK_INT >= 33
+            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, 120);
+        }
         // NativeActivity surfaces otherwise lay out behind the transparent system
         // bars on some Android 10+ devices. Keep the egui toolbar below the clock
         // and navigation affordances so its hit targets match what is drawn.
@@ -493,6 +500,21 @@ public final class MainActivity extends NativeActivity {
             JSONObject q = new JSONObject(request), r = new JSONObject();
             switch (q.getString("op")) {
                 case "poll": { JSONArray a = new JSONArray(); JSONObject e; while ((e = events.poll()) != null) a.put(e); r.put("events", a); break; }
+                case "syncServiceStart": {
+                    Intent sync = new Intent(this, SyncService.class)
+                        .putExtra("title", q.optString("title", "Syncing"))
+                        .putExtra("total", q.optLong("total", 0));
+                    startForegroundService(sync);
+                    r.put("value", true); break;
+                }
+                case "syncServiceUpdate": {
+                    SyncService.update(this, q.optString("title", "Syncing"), q.optLong("completed", 0), q.optLong("total", 0), q.optDouble("speed", 0));
+                    r.put("value", true); break;
+                }
+                case "syncServiceStop": {
+                    stopService(new Intent(this, SyncService.class));
+                    r.put("value", true); break;
+                }
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;
                 case "destination": picker(DESTINATION); break;
                 case "exportDestination": r.put("value", prefs.getBoolean("createDocument", false) ? "Android Save As" : prefs.getString("destination", "")); break;
