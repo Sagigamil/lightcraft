@@ -121,11 +121,14 @@ fn run() -> Result<(), Error> {
         Ok(entries) => entries,
         Err(error) => {
             println!("list failed: {error}");
-            // Show the roots the account can actually see, without inventing a fallback folder.
-            for kind in [3u32, 4u32] {
-                if let Ok(roots) = client.list_dir("/", kind) {
-                    let names: Vec<&str> = roots.iter().map(|e| e.name.as_str()).collect();
-                    println!("root_type {kind} at /: {names:?}");
+            // Show what the account can actually see, without inventing a fallback folder.
+            for (kind, path) in [(3u32, "/"), (4u32, "/"), (3u32, ""), (4u32, "")] {
+                match client.list_dir(path, kind) {
+                    Ok(roots) => {
+                        let names: Vec<&str> = roots.iter().map(|e| e.name.as_str()).collect();
+                        println!("root_type {kind} at {:?}: {names:?}", if path.is_empty() { "" } else { path });
+                    }
+                    Err(e) => println!("root_type {kind} at {:?} failed: {e}", if path.is_empty() { "" } else { path }),
                 }
             }
             return Err(error);
