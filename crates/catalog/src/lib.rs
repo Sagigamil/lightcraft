@@ -14,6 +14,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod dates;
+pub mod destination;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod fault;
@@ -208,6 +209,13 @@ pub enum Op {
         /// The file's format when it changes too (Convert to DNG).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
+    },
+    /// Where to read the original when its source is unavailable (a verified destination copy).
+    /// `None` clears it. Device-local bookkeeping: never written to a portable album manifest.
+    SetFallback {
+        id: PhotoId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Source>,
     },
     /// What a photo's file is now (after it changed on disk: Reload).
     SetContent {
@@ -823,7 +831,7 @@ impl Catalog {
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
             Op::SetMeta { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
-            Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
+            Op::SetFile { .. } | Op::Relink { .. } | Op::SetFallback { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
@@ -1073,8 +1081,16 @@ impl Catalog {
                 let old_format = format.map(|f| std::mem::replace(&mut p.format, f));
                 Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format }
             }
+            Op::SetFallback { id, source } => {
+                let p = self.photo_mut(id)?;
+                Op::SetFallback { id, source: std::mem::replace(&mut p.fallback, source) }
+            }
             Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
                 let p = self.photo_mut(id)?;
+                // a different file no longer matches the verified destination copy
+                if p.file_size != file_size || p.content_hash != content_hash {
+                    p.fallback = None;
+                }
                 Op::SetContent {
                     id,
                     width: std::mem::replace(&mut p.width, width),
@@ -1384,6 +1400,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetCaptured { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }
+        | Op::SetFallback { .. }
         | Op::SetAnalysis { .. }
         | Op::SetDevelop { .. }
         | Op::SetVersions { .. }

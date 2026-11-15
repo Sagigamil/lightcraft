@@ -49,8 +49,8 @@ pub struct Library {
     /// cached in `thumbs/`.
     pub on_disk: bool,
     journal: Journal,
-    /// presets.json, view.json, prefs.json.
-    files: Box<dyn Store>,
+    /// presets.json, view.json, prefs.json, destinations.json.
+    pub(crate) files: Box<dyn Store>,
     /// What happened when the catalog was loaded.
     pub report: LoadReport,
     /// Last persistence error (shown by the UI; ops stay pending and are retried).
@@ -69,7 +69,7 @@ pub struct Library {
     pub settings_warnings: Vec<String>,
     warnings_reported: usize,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
-    blocked: Vec<&'static str>,
+    pub(crate) blocked: Vec<&'static str>,
     /// Keeps other processes out of this library while it's open (last: released after the
     /// journal's background snapshot has landed).
     lock: Option<LibraryLock>,
@@ -342,6 +342,9 @@ impl Session {
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
         }
+        // destination bindings: device-local, so a missing file simply means none configured
+        self.destinations =
+            settings.read::<crate::destinations::StoredDestinations>(files.as_mut(), crate::destinations::STORE_FILE).unwrap_or_default();
         // presets
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
             for p in &mut self.presets {
@@ -404,6 +407,8 @@ impl Session {
             blocked: settings.blocked,
             lock: lock.take(),
         });
+        // An edit made before the library closed may have left a destination album stale.
+        self.refresh_destination_fingerprints();
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);

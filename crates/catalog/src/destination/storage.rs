@@ -1,0 +1,245 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::{Cursor, Read},
+};
+
+pub const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+/// Backends must never overwrite existing objects. A failed write may leave an orphan;
+/// only complete checksum-addressed commits are visible. No deletion is required.
+pub trait DestinationStorage: Send + Sync {
+    /// Immediate child names, not locators. Missing directories return an empty list.
+    fn list(&self, path: &str) -> Result<Vec<String>>;
+    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>>;
+    fn write_new(&mut self, path: &str, source: &mut dyn Read) -> Result<()>;
+    /// Remove an object this library wrote and found corrupt/partial, so a retry can replace it.
+    /// Backends that cannot delete refuse, and the sync reports the blocked object instead.
+    fn remove(&mut self, _path: &str) -> Result<()> {
+        Err(Error::Invalid("This destination cannot replace an interrupted object".into()))
+    }
+}
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+pub fn hash_stream(reader: &mut dyn Read) -> Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        let bytes = buffer.get(..n).ok_or_else(|| Error::Invalid("Invalid stream read length".into()))?;
+        total = total.checked_add(n as u64).ok_or_else(|| Error::Invalid("Object size overflow".into()))?;
+        hash.update(bytes);
+    }
+    Ok((total, format!("{:x}", hash.finalize())))
+}
+pub fn read_metadata(storage: &dyn DestinationStorage, path: &str) -> Result<Vec<u8>> {
+    validate_path(path)?;
+    let mut data = Vec::new();
+    storage.read(path)?.take(MAX_METADATA_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_METADATA_BYTES {
+        return Err(Error::Invalid("Album metadata exceeds 64 MiB".into()));
+    }
+    Ok(data)
+}
+struct HashReader<'a> {
+    inner: &'a mut dyn Read,
+    hash: Sha256,
+    size: u64,
+}
+impl Read for HashReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let bytes = buf.get(..n).ok_or_else(|| std::io::Error::other("Invalid stream read length"))?;
+        self.hash.update(bytes);
+        self.size = self.size.checked_add(n as u64).ok_or_else(|| std::io::Error::other("Object size overflow"))?;
+        Ok(n)
+    }
+}
+pub fn copy_verified(storage: &mut dyn DestinationStorage, path: &str, source: &mut dyn Read) -> Result<(u64, String)> {
+    validate_path(path)?;
+    let mut reader = HashReader { inner: source, hash: Sha256::new(), size: 0 };
+    storage.write_new(path, &mut reader)?;
+    let expected = (reader.size, format!("{:x}", reader.hash.finalize()));
+    if hash_stream(storage.read(path)?.as_mut())? != expected {
+        return Err(Error::Checksum(path.into()));
+    }
+    Ok(expected)
+}
+pub fn write_verified(storage: &mut dyn DestinationStorage, path: &str, bytes: &[u8]) -> Result<()> {
+    // Content-addressed data can be reused on retries, but never trust existence/size alone.
+    match storage.read(path) {
+        Ok(mut old) => {
+            if hash_stream(old.as_mut())? == (bytes.len() as u64, sha256(bytes)) {
+                return Ok(());
+            }
+            // The path is immutable (content-addressed or revisioned): a different object there is
+            // an interrupted write, never a valid one to preserve.
+            storage.remove(path)?;
+        }
+        Err(Error::Missing(_)) => (),
+        Err(e) => return Err(e),
+    }
+    copy_verified(storage, path, &mut Cursor::new(bytes))?;
+    Ok(())
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Commit {
+    parent: Option<String>,
+    manifest: Manifest,
+}
+#[derive(Clone, Debug)]
+pub struct Head {
+    pub manifest: Manifest,
+    pub token: String,
+}
+fn parse_commit(bytes: &[u8], token: &str) -> Result<Commit> {
+    if sha256(bytes) != token {
+        return Err(Error::Checksum("manifest commit".into()));
+    }
+    let c: Commit = serde_json::from_slice(bytes)?;
+    c.manifest.validate()?;
+    if c.parent.as_ref().is_some_and(|p| !valid_hash(p)) {
+        return Err(Error::Invalid("Invalid parent token".into()));
+    }
+    Ok(c)
+}
+/// Read the unique tip. Forks never become last-writer-wins. Incomplete writes are
+/// ignored only when their checksum is invalid; valid but unknown schemas are errors.
+pub fn read_head(storage: &dyn DestinationStorage) -> Result<Head> {
+    // `album.json` is only the bootstrap; a commit chain is authoritative. An interrupted
+    // bootstrap write is recovered from the single root commit by `publish`.
+    let bootstrap: Manifest = match read_metadata(storage, "album.json") {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(Error::Missing(_)) | Err(Error::Json(_)) => return Err(Error::Missing("album.json".into())),
+        Err(e) => return Err(e),
+    };
+    bootstrap.validate()?;
+    let mut commits = BTreeMap::new();
+    for file in storage.list("commits")? {
+        let Some(token) = file.strip_suffix(".json").filter(|t| valid_hash(t)) else { continue };
+        if commits.len() >= 100_000 {
+            return Err(Error::Invalid("Too many manifest revisions".into()));
+        }
+        let bytes = read_metadata(storage, &format!("commits/{file}"))?;
+        if sha256(&bytes) != token {
+            continue;
+        }
+        let c = parse_commit(&bytes, token)?;
+        if c.manifest.album_id != bootstrap.album_id {
+            return Err(Error::Conflict("Album ID changed in destination".into()));
+        }
+        commits.insert(token.to_owned(), c);
+    }
+    if commits.is_empty() {
+        return Err(Error::Invalid("Incomplete album: no verified commit".into()));
+    }
+    let mut parents = HashSet::new();
+    let mut roots = 0;
+    for c in commits.values() {
+        match &c.parent {
+            Some(p) => {
+                let prior = commits.get(p).ok_or_else(|| Error::Invalid("Broken manifest revision chain".into()))?;
+                if c.manifest.revision <= prior.manifest.revision {
+                    return Err(Error::Invalid("Non-increasing manifest revision".into()));
+                }
+                parents.insert(p.clone());
+            }
+            None => {
+                roots += 1;
+            }
+        }
+    }
+    let tips: Vec<_> = commits.iter().filter(|(k, _)| !parents.contains(*k)).collect();
+    if roots != 1 || tips.len() != 1 {
+        return Err(Error::Conflict("Concurrent manifest revisions; preserve and resolve both versions".into()));
+    }
+    let (token, c) = tips.first().ok_or_else(|| Error::Invalid("Missing manifest head".into()))?;
+    Ok(Head { manifest: c.manifest.clone(), token: (*token).clone() })
+}
+/// A crash between the first commit and `album.json` leaves one valid root commit with no
+/// bootstrap. Reuse it as the parent instead of starting a second root (which would be a fork).
+fn recover_root(storage: &dyn DestinationStorage) -> Result<Option<Head>> {
+    let mut commits = BTreeMap::new();
+    for file in storage.list("commits")? {
+        let Some(token) = file.strip_suffix(".json").filter(|t| valid_hash(t)) else { continue };
+        let bytes = read_metadata(storage, &format!("commits/{file}"))?;
+        if sha256(&bytes) != token {
+            continue;
+        }
+        let c = parse_commit(&bytes, token)?;
+        commits.insert(token.to_owned(), c);
+    }
+    let mut roots = Vec::new();
+    for (token, c) in &commits {
+        match &c.parent {
+            Some(p) if !commits.contains_key(p) => return Err(Error::Invalid("Broken manifest revision chain".into())),
+            None => roots.push((token.clone(), c.manifest.clone())),
+            Some(_) => {}
+        }
+    }
+    match roots.len() {
+        0 => Ok(None),
+        1 => {
+            roots.pop().map(|(token, manifest)| Head { manifest, token }).ok_or_else(|| Error::Invalid("Missing recovered manifest".into())).map(Some)
+        }
+        _ => Err(Error::Conflict("Concurrent manifest revisions; preserve and resolve both versions".into())),
+    }
+}
+
+pub fn verify_assets(storage: &dyn DestinationStorage, manifest: &Manifest) -> Result<()> {
+    manifest.validate()?;
+    for p in &manifest.photos {
+        if hash_stream(storage.read(&p.original_path)?.as_mut())? != (p.byte_size, p.sha256.clone()) {
+            return Err(Error::Checksum(p.original_path.clone()));
+        }
+        let data = read_metadata(storage, &p.edit_path)?;
+        if sha256(&data) != p.edit_sha256 {
+            return Err(Error::Checksum(p.edit_path.clone()));
+        }
+        let doc: EditDocument = serde_json::from_slice(&data)?;
+        doc.validate(&p.id)?;
+    }
+    Ok(())
+}
+pub fn publish(storage: &mut dyn DestinationStorage, manifest: &Manifest, parent: Option<&str>) -> Result<Head> {
+    verify_assets(storage, manifest)?;
+    let mut parent = parent.map(str::to_owned);
+    let bootstrap = parent.is_none();
+    match read_head(storage) {
+        Ok(head)
+            if parent.as_deref() == Some(head.token.as_str())
+                && head.manifest.album_id == manifest.album_id
+                && head.manifest.revision < manifest.revision => {}
+        Err(Error::Missing(_)) if parent.is_none() => {
+            // A first publish interrupted after its commit but before album.json: adopt that root.
+            match recover_root(storage)? {
+                Some(head) if head.manifest.album_id == manifest.album_id && head.manifest.revision < manifest.revision => {
+                    parent = Some(head.token);
+                }
+                Some(_) => return Err(Error::Conflict("Destination album identity or revision changed".into())),
+                None => {}
+            }
+        }
+        Ok(_) => return Err(Error::Conflict("Destination revision changed".into())),
+        Err(e) => return Err(e),
+    }
+    let commit = Commit { parent: parent.clone(), manifest: manifest.clone() };
+    let bytes = serde_json::to_vec(&commit)?;
+    let token = sha256(&bytes);
+    write_verified(storage, &format!("commits/{token}.json"), &bytes)?;
+    if bootstrap {
+        write_verified(storage, "album.json", &serde_json::to_vec_pretty(manifest)?)?;
+    }
+    let head = read_head(storage)?;
+    if head.token != token {
+        return Err(Error::Conflict("Destination changed while committing".into()));
+    }
+    Ok(head)
+}

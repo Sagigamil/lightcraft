@@ -1,4 +1,4 @@
-﻿#![forbid(unsafe_code)]
+#![forbid(unsafe_code)]
 use super::platform::Bridge;
 use eframe::egui;
 use lightcraft_catalog::{FsStore, Store};
@@ -30,9 +30,19 @@ struct ImportResult {
     album: Option<u64>,
 }
 
+/// What the next album-destination folder pick is for.
+enum DestinationPick {
+    Sync(u64),
+    Add,
+}
+
 struct App {
     inner: LightcraftApp,
     bridge: Arc<Bridge>,
+    destination_pick: Option<DestinationPick>,
+    /// Albums found by `destination.discover`, offered in a small window.
+    destination_albums: Vec<Value>,
+    destination_root: Option<String>,
     store: FsStore,
     saved: Vec<u8>,
     last_save: Instant,
@@ -76,13 +86,11 @@ impl lightcraft_engine::segment::BackboneEncoder for NpuEncoder {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         std::fs::write(&self.input, &bytes).map_err(|e| fail("input", &e))?;
-        let reply = self
-            .bridge
-            .call(json!({
-                "op": "qnnEncode",
-                "input": self.input.to_string_lossy(),
-                "output": self.output.to_string_lossy(),
-            }))?;
+        let reply = self.bridge.call(json!({
+            "op": "qnnEncode",
+            "input": self.input.to_string_lossy(),
+            "output": self.output.to_string_lossy(),
+        }))?;
         let ms = reply.get("ms").and_then(Value::as_u64).unwrap_or(0);
         let raw = std::fs::read(&self.output).map_err(|e| fail("output", &e))?;
         if raw.len() != n * 4 {
@@ -186,7 +194,6 @@ impl lightcraft_engine::segment::MobileSamRuntime for MobileSamQnn {
         log::info!("MobileSAM decoder: {ms} ms");
         Ok((0..N).map(|i| (masks[i * M..(i + 1) * M].to_vec(), scores[i])).collect())
     }
-
 }
 
 pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
@@ -260,6 +267,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     session.media.availability.set_probe(Arc::new(move |uri| {
         b.call(json!({"op":"exists", "uri":uri})).ok().and_then(|v| v.get("exists").and_then(Value::as_bool)).unwrap_or(false)
     }));
+    // Destination-backed albums: SAF documents, never a raw Path::exists or File read.
+    let staging = dir.join("destination-staging");
+    session.set_destination_io(Arc::new(super::destinations::SafDestinationIo::new(bridge.clone(), staging)));
     let b = bridge.clone();
     let staging = dir.join("exports");
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -340,6 +350,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             Ok(Box::new(App {
                 inner,
                 bridge,
+                destination_pick: None,
+                destination_albums: Vec::new(),
+                destination_root: None,
                 store,
                 saved,
                 last_save: Instant::now(),
@@ -408,6 +421,47 @@ impl App {
         self.importing = Some(rx);
         Ok(())
     }
+    /// The album-destination folder picker returned: configure and sync, or discover albums.
+    fn handle_album_destination(&mut self, ctx: &egui::Context, root: &str) {
+        match self.destination_pick.take() {
+            Some(DestinationPick::Sync(id)) => {
+                let name =
+                    self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
+                let path = lightcraft_engine::destinations::safe_folder_name(&name);
+                if let Err(e) =
+                    self.inner.run("destination.configure", json!({"id": id, "kind": "localFolder", "root": root, "path": path, "name": name}))
+                {
+                    self.inner.toast_error(ctx, e);
+                    return;
+                }
+                self.inner.toast(ctx, format!("Syncing \"{name}\" to the destination…"));
+                match self.inner.run("destination.sync", json!({"id": id})) {
+                    Ok(v) => self.inner.toast(
+                        ctx,
+                        format!(
+                            "Synced \"{name}\": {} verified file(s), {} bytes",
+                            v.get("files").and_then(Value::as_u64).unwrap_or(0),
+                            v.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+                        ),
+                    ),
+                    Err(e) => self.inner.toast_error(ctx, e),
+                }
+            }
+            Some(DestinationPick::Add) => match self.inner.run("destination.discover", json!({"kind": "localFolder", "root": root})) {
+                Ok(Value::Array(items)) if items.is_empty() => {
+                    self.inner.toast_error(ctx, "No LightCraft album (album.json) was found in that folder");
+                }
+                Ok(Value::Array(items)) => {
+                    self.destination_albums = items;
+                    self.destination_root = Some(root.to_string());
+                }
+                Ok(_) => self.inner.toast_error(ctx, "The destination returned an unexpected answer"),
+                Err(e) => self.inner.toast_error(ctx, e),
+            },
+            None => {}
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if self.last_poll.elapsed() < Duration::from_millis(100) {
             return;
@@ -445,6 +499,10 @@ impl App {
                         }
                         "back" => {
                             let _ = self.inner.run("view.back", json!({}));
+                        }
+                        "albumDestination" => {
+                            let root = event.get("value").and_then(Value::as_str).unwrap_or_default().to_string();
+                            self.handle_album_destination(ctx, &root);
                         }
                         "destination" => {
                             super::storage::set_export_destination(&mut self.inner, event.get("value").and_then(Value::as_str).unwrap_or_default());
@@ -586,6 +644,18 @@ impl eframe::App for App {
                     self.request(&ctx, json!({"op":"refresh", "recursive":self.recursive}));
                 }
                 ui.checkbox(&mut self.recursive, "Subfolders");
+                if ui.button("Sync Album").clicked() {
+                    if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
+                        self.destination_pick = Some(DestinationPick::Sync(id.0));
+                        self.request(&ctx, json!({"op":"albumDestination"}));
+                    } else {
+                        self.inner.toast_error(&ctx, "Open an album first");
+                    }
+                }
+                if ui.button("Add Album from Destination").clicked() {
+                    self.destination_pick = Some(DestinationPick::Add);
+                    self.request(&ctx, json!({"op":"albumDestination"}));
+                }
                 if ui.button("Choose Export Folder").clicked() {
                     self.request(&ctx, json!({"op":"destination"}));
                 }
@@ -610,6 +680,36 @@ impl eframe::App for App {
             });
         });
         self.inner.ui(ui);
+        // Albums found in the chosen destination: adding one restores its edits without
+        // copying originals into app storage.
+        if !self.destination_albums.is_empty() {
+            let albums = std::mem::take(&mut self.destination_albums);
+            let root = self.destination_root.clone().unwrap_or_default();
+            let mut chosen: Option<String> = None;
+            let mut cancelled = false;
+            egui::Window::new("Add Album from Destination").collapsible(false).resizable(false).show(&ctx, |ui| {
+                ui.label("Choose an album that is already on the destination:");
+                for album in &albums {
+                    let name = album.get("name").and_then(Value::as_str).unwrap_or("Album");
+                    let path = album.get("path").and_then(Value::as_str).unwrap_or_default();
+                    let photos = album.get("photos").and_then(Value::as_u64).unwrap_or(0);
+                    if ui.button(format!("{name} ({photos} photos)")).clicked() {
+                        chosen = Some(path.to_string());
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+            if let Some(path) = chosen {
+                match self.inner.run("destination.addExisting", json!({"kind": "localFolder", "root": root, "path": path})) {
+                    Ok(v) => self.inner.toast(&ctx, format!("Added album: {} photo(s)", v.get("photos").and_then(Value::as_u64).unwrap_or(0))),
+                    Err(e) => self.inner.toast_error(&ctx, e),
+                }
+            } else if !cancelled {
+                self.destination_albums = albums;
+            }
+        }
     }
     fn on_exit(&mut self) {
         if let Err(e) = self.save() {

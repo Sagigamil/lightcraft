@@ -8,6 +8,8 @@ mod app;
 #[cfg(all(target_os = "android", any(debug_assertions, feature = "control")))]
 #[path = "../../lightcraft/src/control_server.rs"]
 mod control_server;
+#[cfg(target_os = "android")]
+mod destinations;
 pub mod gestures;
 #[cfg(target_os = "android")]
 mod platform;

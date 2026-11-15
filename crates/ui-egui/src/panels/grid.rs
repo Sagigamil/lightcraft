@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use lightcraft_catalog::destination::SyncDot;
 use lightcraft_catalog::{Catalog, ColorLabel, DateRun, Flag, GroupBy, PhotoId, SortKey, StackId};
 use serde_json::json;
 
@@ -152,14 +153,30 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         None => {
             let full = crate::i18n::source_title(&app.session);
             let count_w = ui.painter().layout_no_wrap(cnt.clone(), t.font(12.5), t.text_dim).size().x;
-            // the title gives way to the count: a long album or folder name is trimmed, in full on hover
-            let room = (hr.width() - 20.0 - count_w - 36.0).max(0.0);
+            let album_dot = match app.session.source {
+                lightcraft_engine::LibrarySource::Album(id) => app.session.destination_status(id),
+                _ => None,
+            };
+            let dot_room = if album_dot.is_some() { 12.0 } else { 0.0 };
+            // the title gives way to the count and the sync dot: a long album name is trimmed, in full on hover
+            let room = (hr.width() - 20.0 - count_w - 36.0 - dot_room).max(0.0);
             let font = t.semibold(17.0);
             let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
             let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
             let count_rect = ui.painter().text(pos2(hr.right() - 20.0, hr.center().y), Align2::RIGHT_CENTER, cnt, t.font(12.5), t.text_dim);
             crate::widgets::register(ui.ctx(), "grid:title", title_rect);
             crate::widgets::register(ui.ctx(), "grid:count", count_rect);
+            if let Some(status) = album_dot {
+                let color = match status.dot {
+                    SyncDot::Grey => Color32::from_rgb(150, 150, 150),
+                    SyncDot::Orange => Color32::from_rgb(230, 145, 35),
+                    SyncDot::Green => Color32::from_rgb(52, 170, 85),
+                };
+                let at = pos2(title_rect.right() + 7.0, hr.center().y);
+                ui.painter().circle_filled(at, 3.5, color);
+                ui.interact(Rect::from_center_size(at, vec2(14.0, 14.0)), ui.id().with("grid-destination-dot"), Sense::hover())
+                    .on_hover_text(format!("{}: {}", crate::i18n::tr("Destination"), status.label));
+            }
             if title != full {
                 ui.interact(title_rect, ui.id().with("grid-title"), Sense::hover()).on_hover_text(full);
             }
@@ -1032,7 +1049,7 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     ui.separator();
     // the original moved or its drive is gone: point the photo at the file again
     // (a cached answer, checked off the UI thread)
-    let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lightcraft_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
+    let missing = lightcraft_engine::cmd::missing::is_missing(&app.session.catalog, &app.session.media.availability, id);
     if missing && ui.button(crate::i18n::tr("Locate Missing File…")).clicked() {
         let _ = app.run("photo.locate", json!({}));
     }

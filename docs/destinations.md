@@ -1,0 +1,129 @@
+# Destination-backed albums
+
+Implements the local-first, destination-backed library in
+`LightCraft_NAS_Plan_v2.md`: an album can be copied, verified and edited on a
+user-chosen destination folder (UGREEN NAS via UGREENlink, or a local folder via
+Android's Storage Access Framework), while the originals stay on the SD card
+while it is available.
+
+`UGREENlink` is deliberately gated: its authentication, OTP, session renewal and
+streaming have not passed an Android proof of concept. The command refuses it
+with a clear error; there is **no WebDAV or protocol fallback**. Local SAF
+folders are the supported destination today.
+
+## Portable album folder
+
+```text
+<chosen root>/<album folder>/
+  album.json                 bootstrap manifest (the current head)
+  commits/<sha256>.json      immutable {parent, manifest} commits
+  originals/<photo-uuid>-<hash16>.<ext>
+  edits/<photo-uuid>-r<n>.json
+```
+
+- `albumId` and each photo `id` are UUIDs. The catalog's numeric ids are
+  device-local and never leave the device.
+- Files are content-addressed or revisioned and are **never overwritten**. A
+  retry reuses an object only after hashing it again.
+- Per-photo edit documents contain the real `Photo` representation (develop
+  settings, masks, history, ratings, metadata) with the numeric id, source and
+  fallback scrubbed.
+- The device-local SAF tree URI or filesystem root is stored in
+  `destinations.json` beside the catalog, not in the portable album. Device
+  paths and credentials never appear in `album.json` or edit files.
+- `album.json` is the bootstrap manifest. Every later commit is an immutable
+  `commits/<sha256>.json` whose `parent` points at the previous commit. A fork
+  (two tips) is a conflict, never an unconditional last-writer-wins.
+
+## Sync semantics
+
+`destination.sync`:
+
+1. Reads every catalog original (from the SD source, else its verified
+   destination fallback).
+2. Streams it to a new destination object and reads it back to compute SHA-256.
+3. Writes the photo's edit document under a new revision path when its portable
+   state changed.
+4. Publishes a new manifest commit only after every original and edit document
+   verifies, with the previous commit as parent.
+5. Records the verified token/revision in the durable ledger and sets each
+   photo's fallback to the destination document URI. When the SD source is
+   gone, rendering, previews, merge and export read the fallback.
+
+The album dot is derived from the persisted ledger and the album's portable
+fingerprint:
+
+| Dot | Meaning |
+|---|---|
+| Grey | no sync started / no destination configured |
+| Orange | copying, verifying, unsynced edit, queued work, failure, conflict, paused, or destination unavailable |
+| Green | every original, edit document and the manifest commit verified; destination available; fingerprint unchanged |
+
+Any rating, develop, mask, metadata or membership change makes the album orange
+on the next command. It is green again only after a successful verified sync.
+`destination.release` is blocked unless the album is green and the destination
+is reachable; it removes app-managed `Originals/` copies only. Deleting SD-card
+files is a separate destructive action and is **not** enabled.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `destination.configure` | bind an album to `{kind, root, path}`; keeps the UUID and ledger when unchanged |
+| `destination.status` | persisted dot, label, progress, revisions, availability, error |
+| `destination.refresh` | ask the destination whether it is reachable (separate from green) |
+| `destination.sync` | verified copy and manifest commit |
+| `destination.release` | gated removal of app-managed copies |
+| `destination.discover` | list album manifests below a root |
+| `destination.addExisting` | restore an album, its edits and photo list from a destination by `albumId` |
+
+## Source resolution
+
+`Photo.fallback` (catalog format v14) is the verified destination source. The
+media layer, preview loader, merge and export read it when the primary source is
+known to be offline; `Missing Photos` reports a photo only when **both** its
+source and fallback are gone. This is what makes an ejected SD card continue to
+work without rewriting the catalog's source paths.
+
+## Android
+
+The Java bridge resolves a relative path below the persisted destination tree one
+display-name component at a time (`destList`, `destRead`, `destWrite`,
+`destExists`, `destUri`, `destHash`). Rust's `SafDestinationIo` streams writes
+through an app-private temp file; reads materialize a temp file and delete it
+when the reader is dropped. The toolbar adds **Sync Album** (picks the
+destination root, creates a safe album folder and syncs the open album) and
+**Add Album from Destination** (discovers `album.json` files and offers them).
+
+## Known limits in this build
+
+- UGREENlink is not implemented (gated by design).
+- Android runs `destination.sync` on the UI thread; a large album blocks until
+  it finishes. The engine commands are synchronous by design so a host can move
+  them to a worker.
+- Thumbnails/previews are not uploaded; the gallery uses the local render cache
+  and destination originals. No server-side RAW thumbnail extraction yet.
+- The Android destination readback path is capped at 512 MiB per stream (the
+  same materialization cap as source reads); a larger video cannot sync yet.
+- An interrupted write leaves a partial object at an immutable path; the next
+  sync removes and rewrites it. A backend that cannot delete refuses instead of
+  overwriting silently.
+- A crash between the first commit and `album.json` is recovered by adopting
+  the single orphan root as the parent. Genuine concurrent forks are reported
+  as conflicts, never resolved by choosing a writer.
+- The 1k/10k/50k-photo and real NAS/cellular benchmarks in the plan's acceptance
+  matrix require hardware and data that this change does not claim to have run.
+
+## Tests
+
+- `crates/catalog/src/destination/tests.rs`: path traversal, future schema,
+  checksum mismatch, immutable commits, forks, release gating, ledger
+  serialization.
+- `crates/engine/src/destinations/tests.rs`: green only after verification, any
+  edit turns orange, corrupt readback never green, fresh-install restore by
+  album UUID, reopening a library keeps the ledger and binding, UGREENlink
+  refusal.
+- `crates/engine/src/tests_import.rs`: destination fallback keeps a photo out
+  of `Missing Photos`; Android `content://` probe regression.
+- `a_v14_library_keeps_every_format_field`: `Photo.fallback` and
+  `Op::SetFallback` round-trip.

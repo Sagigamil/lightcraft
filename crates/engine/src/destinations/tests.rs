@@ -1,0 +1,338 @@
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+use std::sync::{Arc, Mutex};
+
+use lightcraft_catalog::destination::{self, DestinationStorage};
+use lightcraft_catalog::{Album, AlbumId, Op, Photo, PhotoId, Source};
+use serde_json::json;
+
+use super::*;
+
+#[derive(Clone, Default)]
+struct Memory {
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    sources: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    uris: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+}
+
+impl Memory {
+    fn put_source(&self, path: &str, bytes: &[u8]) {
+        self.sources.lock().unwrap().insert(path.into(), bytes.to_vec());
+    }
+    fn files(&self) -> BTreeMap<String, Vec<u8>> {
+        self.files.lock().unwrap().clone()
+    }
+}
+
+struct MemoryStorage {
+    memory: Memory,
+}
+
+impl DestinationStorage for MemoryStorage {
+    fn list(&self, path: &str) -> std::result::Result<Vec<String>, destination::Error> {
+        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+        let mut names: Vec<String> =
+            self.memory.files().keys().filter_map(|k| k.strip_prefix(&prefix)).filter(|k| !k.contains('/')).map(str::to_owned).collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+    fn read(&self, path: &str) -> std::result::Result<Box<dyn Read + Send>, destination::Error> {
+        let bytes = self.memory.files().get(path).cloned().ok_or_else(|| destination::Error::Missing(path.into()))?;
+        Ok(Box::new(Cursor::new(bytes)))
+    }
+    fn write_new(&mut self, path: &str, source: &mut dyn Read) -> std::result::Result<(), destination::Error> {
+        if self.memory.files().contains_key(path) {
+            return Err(destination::Error::Conflict(format!("{path} exists")));
+        }
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes)?;
+        self.memory.files.lock().unwrap().insert(path.into(), bytes);
+        Ok(())
+    }
+}
+
+struct MemoryIo {
+    memory: Memory,
+}
+
+impl DestinationIo for MemoryIo {
+    fn storage(&self, kind: DestinationKind, _root: &str, _path: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
+        kind.supported().map_err(|e| e.to_string())?;
+        Ok(Box::new(MemoryStorage { memory: self.memory.clone() }))
+    }
+    fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+        if let Some(bytes) = self.memory.uris.lock().unwrap().get(path) {
+            return Ok(bytes.clone());
+        }
+        self.memory.sources.lock().unwrap().get(path).cloned().ok_or_else(|| format!("{path}: no source"))
+    }
+    fn uri_for(&self, _kind: DestinationKind, root: &str, path: &str, relative: &str) -> std::result::Result<String, String> {
+        let key = relative.to_string();
+        let uri = format!("mem://{root}/{path}/{key}");
+        if let Some(bytes) = self.memory.files().get(&key) {
+            self.memory.uris.lock().unwrap().insert(uri.clone(), bytes.clone());
+        }
+        Ok(uri)
+    }
+}
+
+fn session_with_album(memory: &Memory, album: AlbumId, photos: &[(PhotoId, &str, &[u8])]) -> Session {
+    memory.sources.lock().unwrap().clear();
+    let mut s = Session::new();
+    s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    let mut ops = Vec::new();
+    for (id, path, bytes) in photos {
+        memory.put_source(path, bytes);
+        let mut p = Photo::new(*id, Source::File { path: (*path).into() }, &format!("{}.jpg", id.0), "JPEG", 8, 8, "2026-11-15");
+        p.file_size = bytes.len() as u64;
+        ops.push(Op::AddPhoto { photo: Box::new(p) });
+    }
+    ops.push(Op::AddAlbum { album: Album::new(album, "Vietnam — Hanoi") });
+    ops.push(Op::SetAlbumPhotos { id: album, photos: photos.iter().map(|(id, _, _)| *id).collect() });
+    s.commit("Add", Op::Batch { ops }).unwrap();
+    s.refresh_destination_fingerprints();
+    s
+}
+
+fn status(s: &Session, album: AlbumId) -> serde_json::Value {
+    s.destination_status_value(&json!({ "id": album.0 })).unwrap()
+}
+
+#[test]
+fn green_only_after_verified_originals_and_a_committed_manifest() {
+    let memory = Memory::default();
+    let album = AlbumId(1);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first"), (PhotoId(2), "content://source/2", b"second")]);
+    let configured = s.execute("destination.configure", &json!({"id": 1, "kind": "localFolder", "root": "tree", "path": "Vietnam — Hanoi"})).unwrap();
+    assert_eq!(configured["dot"], "grey");
+
+    let synced = s.execute("destination.sync", &json!({"id": 1})).unwrap();
+    assert_eq!(synced["dot"], "green", "{synced}");
+    assert_eq!(synced["files"], 2);
+    let files = memory.files();
+    assert!(files.contains_key("album.json"));
+    assert!(files.keys().any(|k| k.starts_with("originals/")), "{files:?}");
+    assert!(files.keys().any(|k| k.starts_with("edits/")), "{files:?}");
+    assert!(files.keys().any(|k| k.starts_with("commits/")), "{files:?}");
+    assert_eq!(status(&s, album)["dot"], "green");
+
+    // The verified original is now the photo's fallback when the source is gone.
+    for id in [PhotoId(1), PhotoId(2)] {
+        let p = s.catalog.photo(id).unwrap();
+        assert!(matches!(p.fallback, Some(Source::File { ref path }) if path.starts_with("mem://tree/")), "{:?}", p.fallback);
+    }
+}
+
+#[test]
+fn any_edit_turns_a_green_album_orange_until_resynced() {
+    let memory = Memory::default();
+    let album = AlbumId(1);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first")]);
+    s.execute("destination.configure", &json!({"id": 1, "root": "tree", "path": "Trip"})).unwrap();
+    s.execute("destination.sync", &json!({"id": 1})).unwrap();
+    assert_eq!(status(&s, album)["dot"], "green");
+
+    s.selection = crate::Selection::single(PhotoId(1));
+    s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    let stale = status(&s, album);
+    assert_eq!(stale["dot"], "orange", "{stale}");
+    assert!(s.execute("destination.release", &json!({"id": 1, "deleteAppCopies": true})).is_err());
+
+    let again = s.execute("destination.sync", &json!({"id": 1})).unwrap();
+    assert_eq!(again["dot"], "green");
+    assert_eq!(again["revision"], 2);
+    let files = memory.files();
+    let manifest: serde_json::Value = serde_json::from_slice(files.get("album.json").unwrap()).unwrap();
+    assert_eq!(manifest["photos"].as_array().map(Vec::len), Some(1));
+    assert_eq!(status(&s, album)["dot"], "green");
+}
+
+#[test]
+fn a_corrupt_readback_never_reports_green() {
+    let memory = Memory::default();
+    let album = AlbumId(1);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first")]);
+    s.execute("destination.configure", &json!({"id": 1, "root": "tree", "path": "Trip"})).unwrap();
+    // Backend that flips a byte on the way out: the copy cannot verify.
+    struct Corrupt(MemoryStorage);
+    impl DestinationStorage for Corrupt {
+        fn list(&self, path: &str) -> std::result::Result<Vec<String>, destination::Error> {
+            self.0.list(path)
+        }
+        fn read(&self, path: &str) -> std::result::Result<Box<dyn Read + Send>, destination::Error> {
+            let mut bytes = Vec::new();
+            self.0.read(path)?.read_to_end(&mut bytes)?;
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 0xff;
+            }
+            Ok(Box::new(Cursor::new(bytes)))
+        }
+        fn write_new(&mut self, path: &str, source: &mut dyn Read) -> std::result::Result<(), destination::Error> {
+            self.0.write_new(path, source)
+        }
+    }
+    struct CorruptIo(Memory);
+    impl DestinationIo for CorruptIo {
+        fn storage(&self, _: DestinationKind, _: &str, _: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
+            Ok(Box::new(Corrupt(MemoryStorage { memory: self.0.clone() })))
+        }
+        fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+            self.0.sources.lock().unwrap().get(path).cloned().ok_or_else(|| "no source".into())
+        }
+        fn uri_for(&self, _: DestinationKind, _: &str, _: &str, _: &str) -> std::result::Result<String, String> {
+            Ok(String::new())
+        }
+    }
+    s.set_destination_io(Arc::new(CorruptIo(memory.clone())));
+    assert!(s.execute("destination.sync", &json!({"id": 1})).is_err());
+    let s2 = status(&s, album);
+    assert_eq!(s2["dot"], "orange", "{s2}");
+    assert!(s2["error"].as_str().is_some_and(|e| e.contains("Checksum")), "{s2}");
+}
+
+#[test]
+fn a_fresh_install_restores_the_album_and_edits_from_the_destination() {
+    let memory = Memory::default();
+    let album = AlbumId(1);
+    let mut source = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first")]);
+    source.execute("destination.configure", &json!({"id": 1, "root": "tree", "path": "Trip"})).unwrap();
+    source.selection = crate::Selection::single(PhotoId(1));
+    source.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    source.execute("destination.sync", &json!({"id": 1})).unwrap();
+
+    let mut restored = Session::new();
+    restored.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    let added = restored.execute("destination.addExisting", &json!({"root": "tree", "path": "Trip"})).unwrap();
+    assert_eq!(added["photos"], 1, "{added}");
+    let album_id = AlbumId(added["album"].as_u64().unwrap());
+    let photos = restored.catalog.album_photos(album_id);
+    assert_eq!(photos.len(), 1);
+    let p = restored.catalog.photo(photos[0]).unwrap();
+    assert_eq!(p.rating, 4, "the destination edit document is authoritative");
+    assert!(matches!(&p.source, Source::File { path } if path.starts_with("mem://tree/Trip/originals/")));
+    assert_eq!(status(&restored, album_id)["dot"], "green");
+}
+
+#[test]
+fn the_ledger_and_binding_survive_reopening_the_library() {
+    let memory = Memory::default();
+    let album = AlbumId(1);
+    let dir = std::env::temp_dir().join(format!("lc-dest-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    s.execute_fn("test.setup", |s| {
+        let mut ops = Vec::new();
+        for id in [1u64, 2] {
+            let path = format!("content://source/{id}");
+            memory.put_source(&path, format!("photo {id}").as_bytes());
+            let mut p = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.jpg"), "JPEG", 8, 8, "2026-11-15");
+            p.file_size = format!("photo {id}").len() as u64;
+            ops.push(Op::AddPhoto { photo: Box::new(p) });
+        }
+        ops.push(Op::AddAlbum { album: Album::new(AlbumId(1), "Trip") });
+        ops.push(Op::SetAlbumPhotos { id: AlbumId(1), photos: vec![PhotoId(1), PhotoId(2)] });
+        s.commit("Add", Op::Batch { ops })?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    s.execute("destination.configure", &json!({"id": 1, "root": "tree", "path": "Trip"})).unwrap();
+    s.execute("destination.sync", &json!({"id": 1})).unwrap();
+    assert_eq!(status(&s, album)["dot"], "green");
+    let uuid = s.destination_record(album).map(|r| r.album_id.clone());
+
+    // Reopen the same library: the ledger and the portable UUID mapping are in destinations.json.
+    s.open_library(&dir, false).unwrap();
+    s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    let reopened = status(&s, album);
+    assert_eq!(reopened["dot"], "green", "{reopened}");
+    assert_eq!(s.destination_record(album).map(|r| r.photos.len()), Some(2));
+    assert_eq!(s.destination_record(album).map(|r| r.album_id.clone()), uuid);
+
+    s.selection = crate::Selection::single(PhotoId(1));
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    assert_eq!(status(&s, album)["dot"], "orange");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The native backend writes real files below `root/path` and reads them back byte for byte.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_local_folder_destination_writes_and_verifies_real_files() {
+    let base = std::env::temp_dir().join(format!("lc-dest-fs-{}", std::process::id()));
+    let (src, dest) = (base.join("source"), base.join("destination"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&src).unwrap();
+    let a = src.join("IMG_1.jpg");
+    let b = src.join("IMG_2.jpg");
+    std::fs::write(&a, b"first original").unwrap();
+    std::fs::write(&b, b"second original").unwrap();
+    let mut s = Session::new();
+    s.set_destination_io(Arc::new(LocalDestinationIo));
+    let album = AlbumId(1);
+    s.execute_fn("test.setup", |s| {
+        s.commit(
+            "Add",
+            Op::Batch {
+                ops: vec![
+                    Op::AddPhoto {
+                        photo: Box::new(Photo::new(
+                            PhotoId(1),
+                            Source::File { path: a.to_string_lossy().to_string() },
+                            "IMG_1.jpg",
+                            "JPEG",
+                            8,
+                            8,
+                            "2026-11-15",
+                        )),
+                    },
+                    Op::AddPhoto {
+                        photo: Box::new(Photo::new(
+                            PhotoId(2),
+                            Source::File { path: b.to_string_lossy().to_string() },
+                            "IMG_2.jpg",
+                            "JPEG",
+                            8,
+                            8,
+                            "2026-11-15",
+                        )),
+                    },
+                    Op::AddAlbum { album: Album::new(album, "Trip") },
+                    Op::SetAlbumPhotos { id: album, photos: vec![PhotoId(1), PhotoId(2)] },
+                ],
+            },
+        )?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    s.execute("destination.configure", &json!({"id": 1, "kind": "localFolder", "root": dest.to_string_lossy(), "path": "Trip"})).unwrap();
+    let synced = s.execute("destination.sync", &json!({"id": 1})).unwrap();
+    assert_eq!(synced["dot"], "green", "{synced}");
+    let album_dir = dest.join("Trip");
+    assert!(album_dir.join("album.json").is_file());
+    assert!(album_dir.join("commits").is_dir());
+    assert!(album_dir.join("originals").is_dir());
+    assert_eq!(s.destination_record(album).map(|r| r.photos.len()), Some(2));
+    for bound in &s.destination_record(album).unwrap().photos {
+        let bytes = std::fs::read(album_dir.join(&bound.original_path)).unwrap();
+        assert_eq!(lightcraft_catalog::destination::sha256(&bytes), bound.sha256);
+    }
+    // A traversal in a manifest is never joined onto the destination path.
+    assert!(
+        DestinationConfig { kind: DestinationKind::LocalFolder, root: dest.to_string_lossy().to_string(), path: "../escape".into() }
+            .validate()
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ugreenlink_is_refused_until_its_proof_of_concept_passes() {
+    let memory = Memory::default();
+    let album = AlbumId(1);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first")]);
+    let e = s.execute("destination.configure", &json!({"id": 1, "kind": "ugreenLink", "root": "nas", "path": "Trip"})).unwrap_err();
+    assert!(e.to_string().contains("UGREENlink is not enabled"), "{e}");
+}

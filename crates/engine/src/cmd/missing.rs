@@ -26,14 +26,38 @@ pub fn checked_path(p: &Photo) -> Option<&str> {
     }
 }
 
-/// Every in-scope photo's file ([`checked_path`]), without touching the disk.
-pub fn candidates(cat: &Catalog) -> Vec<String> {
-    cat.photos().filter_map(|p| checked_path(p).map(str::to_string)).collect()
+/// Every in-scope photo's source path and its verified destination fallback, without touching the
+/// disk. A photo is missing only when both are gone.
+pub fn candidates(cat: &Catalog) -> Vec<(String, Option<String>)> {
+    cat.photos()
+        .filter_map(|p| {
+            let path = checked_path(p)?;
+            let fallback = match &p.fallback {
+                Some(Source::File { path }) => Some(path.clone()),
+                _ => None,
+            };
+            Some((path.to_string(), fallback))
+        })
+        .collect()
 }
 
 /// [`missing`] with the existence check supplied (tests count the file-system calls).
 pub fn missing_with(cat: &Catalog, mut exists: impl FnMut(&str) -> bool) -> Vec<(PhotoId, String)> {
-    cat.photos().filter_map(|p| checked_path(p).filter(|f| !exists(f)).map(|f| (p.id, f.to_string()))).collect()
+    cat.photos()
+        .filter_map(|p| {
+            let path = checked_path(p)?;
+            if exists(path) {
+                return None;
+            }
+            // the SD card is gone but the verified destination copy is readable
+            if let Some(Source::File { path: fallback }) = &p.fallback
+                && exists(fallback)
+            {
+                return None;
+            }
+            Some((p.id, path.to_string()))
+        })
+        .collect()
 }
 
 /// Library photos whose original file can't be found: (id, path). Uses the session's availability
@@ -51,7 +75,17 @@ pub fn missing(s: &Session) -> Vec<(PhotoId, String)> {
 /// the photos its query already narrowed to). In the app `avail` answers from its cache (files
 /// not checked yet count as present until the background check finds them gone).
 pub fn is_missing(cat: &Catalog, avail: &crate::availability::Availability, id: PhotoId) -> bool {
-    !cfg!(target_arch = "wasm32") && cat.photo(id).and_then(|p| checked_path(p)).is_some_and(|f| avail.is_offline(f))
+    !cfg!(target_arch = "wasm32")
+        && cat.photo(id).is_some_and(|p| {
+            let Some(path) = checked_path(p) else { return false };
+            if !avail.is_offline(path) {
+                return false;
+            }
+            match &p.fallback {
+                Some(Source::File { path }) => avail.is_offline(path),
+                _ => true,
+            }
+        })
 }
 
 fn relink_op(id: PhotoId, path: &str) -> Op {
@@ -299,7 +333,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
 /// among the photos the plan names.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| checked_path(p)) == Some(from);
-    let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
+    let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().map(|(path, _)| path).collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {

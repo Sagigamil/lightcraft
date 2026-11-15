@@ -1363,7 +1363,8 @@ fn prepare_guarded(
         let job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         Work::Render(Box::new(RenderWork { job, meta, opts: o.clone() }))
     } else {
-        let lightcraft_catalog::Source::File { path } = &p.source else {
+        let origin = crate::media::read_source(p, &session.media.availability);
+        let lightcraft_catalog::Source::File { path } = origin else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
         };
         Work::File {

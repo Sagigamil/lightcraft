@@ -864,6 +864,22 @@ fn missing_photos_skip_local_browse_records() {
     assert_eq!(s.visible_cloned().len(), 4, "the view lists what the count counts");
 }
 
+/// A photo whose SD original is gone but whose verified destination copy is readable is not
+/// missing; Missing Photos only lists it once both are unavailable.
+#[test]
+fn a_destination_fallback_keeps_a_photo_out_of_missing() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "content://source/1".into() }, "IMG_1.RW2", "RW2", 60, 40, "2026-01-01T00:00:00");
+    p.fallback = Some(Source::File { path: "content://destination/IMG_1.RW2".into() });
+    s.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let mut present = |path: &str| path.starts_with("content://destination/");
+    assert!(crate::cmd::missing::missing_with(&s.catalog, &mut present).is_empty());
+    assert_eq!(crate::cmd::missing::candidates(&s.catalog), vec![("content://source/1".into(), Some("content://destination/IMG_1.RW2".into()))]);
+    let mut gone = |_path: &str| false;
+    assert_eq!(crate::cmd::missing::missing_with(&s.catalog, &mut gone).len(), 1);
+}
+
 /// Android originals are `content://` documents, not file-system paths: Missing Photos must ask
 /// the session's availability probe (the ContentResolver on Android), or `Path::exists` would
 /// report every imported photo missing while the view — which uses the probe — shows none.

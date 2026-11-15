@@ -256,6 +256,10 @@ pub struct HistoryStep {
 pub struct Photo {
     pub id: PhotoId,
     pub source: Source,
+    /// Where to read the original when `source` is unavailable (an SD card that was ejected):
+    /// a verified destination copy (UGREEN NAS or a local folder). Device-local, never exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Source>,
     pub file_name: String,
     #[serde(default)]
     pub kind: MediaKind,
@@ -408,6 +412,7 @@ impl Photo {
         Photo {
             id,
             source,
+            fallback: None,
             file_name: file_name.to_string(),
             kind: MediaKind::Image,
             format: format.to_string(),

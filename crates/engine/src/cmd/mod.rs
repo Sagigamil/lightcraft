@@ -10,6 +10,7 @@ mod color;
 pub(crate) mod convert;
 mod cull;
 pub mod curves;
+pub mod destination;
 mod develop;
 mod edit;
 mod export;
@@ -117,6 +118,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(library::specs());
+        v.extend(destination::specs());
         v.extend(develop::specs());
         v.extend(color::specs());
         v.extend(curves::specs());

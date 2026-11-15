@@ -46,6 +46,9 @@ proptest = "1"
 bytemuck = { version = "1", features = ["derive"] }
 crc32fast = "1"
 siphasher = "1"
+# Portable destination albums: immutable UUID identities and verified content hashes.
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 libc = "0.2" # dev-only: process CPU time in benches
 dhat = "0.3" # opt-in heap profiling (lightcraft-cli --features dhat-heap); never in default builds
 

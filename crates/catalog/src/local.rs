@@ -338,6 +338,7 @@ impl Op {
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }
             | Op::Relink { id, .. }
+            | Op::SetFallback { id, .. }
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. } => out(*id),

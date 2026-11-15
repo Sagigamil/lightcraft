@@ -228,7 +228,8 @@ fn op_variants_are_versioned() {
             | Op::Relink { .. }
             | Op::SetContent { .. }
             | Op::SetLabelName { .. }
-            | Op::Batch { .. } => 1,
+            | Op::Batch { .. }
+            | Op::SetFallback { .. } => 1,
             Op::SetBrowsed { .. } => 2,
             Op::SetAlbumOrder { .. } => 3,
             Op::SetEmbeddedLens { .. } => 4,
@@ -238,19 +239,20 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
         }
     }
-    /// v13: Lens Blur in develop settings and mask adjustments (v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`;
-    /// v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 13;
+    /// v14: `Photo.fallback` (v13: Lens Blur in develop settings and mask adjustments; v12:
+    /// `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`;
+    /// v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 14;
     let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
-/// Every field the v2 build did not know (format 3-13) survives a snapshot: album order, the
-/// keyword list, folder records, the History cursor, the As Shot stamp, the preview stamp, embedded
-/// lens data, the WB scale, masks on the photo with Lens Blur, shared segmentation grids and Lens
-/// Blur settings. Written in v13, read back equal.
+/// Every field the v2 build did not know (format 3-14) survives a snapshot: album order, the
+/// keyword list, folder records, the History cursor, the destination fallback, the As Shot stamp,
+/// the preview stamp, embedded lens data, the WB scale, masks on the photo with Lens Blur, shared
+/// segmentation grids and Lens Blur settings. Written in v14, read back equal.
 #[test]
-fn a_v13_library_keeps_every_format_field() {
+fn a_v14_library_keeps_every_format_field() {
     use crate::folders::FolderRecord;
     let mut c = Catalog::new();
     let op = photo(&mut c);
@@ -263,6 +265,7 @@ fn a_v13_library_keeps_every_format_field() {
     c.apply(Op::SetKeyword { path: "travel|italy".into(), info: Some(info) }).unwrap();
     c.apply(Op::SetFolderRecord { folder: "/p".into(), record: Some(FolderRecord { label: Some(ColorLabel::Red) }) }).unwrap();
     c.apply(Op::SetHistoryCursor { id, cursor: Some(0) }).unwrap();
+    c.apply(Op::SetFallback { id, source: Some(Source::File { path: "content://destination/original".into() }) }).unwrap();
     c.apply(Op::SetAsShotWb { id, wb: Some((5000.0, 3.0)) }).unwrap();
     c.apply(Op::SetEmbeddedLens {
         id,
@@ -315,5 +318,5 @@ fn a_v13_library_keeps_every_format_field() {
 
     let (_, back, r) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(r.upgraded_from, None);
-    assert_eq!(back.to_snapshot(), c.to_snapshot(), "every v13 field round-trips");
+    assert_eq!(back.to_snapshot(), c.to_snapshot(), "every v14 field round-trips");
 }

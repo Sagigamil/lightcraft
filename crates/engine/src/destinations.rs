@@ -1,0 +1,918 @@
+//! Destination-backed albums: a portable album folder on a user-chosen UGREEN NAS or local
+//! folder, verified originals, per-photo edit documents and a durable sync ledger.
+//!
+//! The catalog's numeric [`AlbumId`] is device-local. A destination album has an immutable UUID
+//! (its portable identity) and one [`BoundPhoto`] per catalog photo, recording the UUID, verified
+//! SHA-256s and revision of the destination assets. The device-local SAF/NAS locator lives in
+//! `destinations.json` beside the catalog; it is never written into `album.json` or an edit file.
+//!
+//! The storage half is a [`DestinationIo`] supplied by the host: Android maps the folder to a
+//! persisted `content://` tree through the ContentResolver, while native builds can use a local
+//! directory. UGREENlink stays unsupported until its authentication, OTP and streaming proof of
+//! concept passes; there is no protocol fallback.
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use lightcraft_catalog::destination::{self, DestinationKind, DestinationStorage, EditDocument, Ledger, Manifest, PortablePhoto, SyncDot};
+use lightcraft_catalog::{AlbumId, Op, Photo, PhotoId, Source};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{EngineError, Result, Session};
+
+/// Device-local destination bindings (`destinations.json` in the library).
+pub const STORE_FILE: &str = "destinations.json";
+
+/// Where one album lives in the chosen destination. `root` is the device-local folder (an Android
+/// SAF tree URI), `path` the album's relative directory below it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DestinationConfig {
+    pub kind: DestinationKind,
+    pub root: String,
+    pub path: String,
+}
+
+impl DestinationConfig {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        self.kind.supported().map_err(|e| e.to_string())?;
+        if self.root.trim().is_empty() || self.root.len() > 8192 {
+            return Err("Choose a destination folder".into());
+        }
+        // An empty path means the chosen root is the album folder itself (Add from Destination
+        // can find `album.json` there).
+        if !self.path.is_empty() {
+            destination::validate_path(&self.path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// One catalog photo's verified destination assets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundPhoto {
+    pub catalog_id: PhotoId,
+    /// The immutable portable identity (`album.json` `photos[].id`).
+    pub photo_id: String,
+    pub original_path: String,
+    pub edit_path: String,
+    pub sha256: String,
+    pub edit_sha256: String,
+    pub byte_size: u64,
+    /// Revision of the edit document, raised only when the photo's portable state changes.
+    pub edit_revision: u64,
+    /// Fingerprint of the catalog photo's portable state at that revision.
+    pub fingerprint: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DestinationRecord {
+    /// The device-local catalog album this record belongs to.
+    pub album: AlbumId,
+    pub config: DestinationConfig,
+    /// The immutable album UUID shared by every destination copy.
+    pub album_id: String,
+    pub ledger: Ledger,
+    pub photos: Vec<BoundPhoto>,
+    /// Fingerprint of the album's portable state; a mismatch means unsynced changes.
+    pub fingerprint: u64,
+    pub verified_fingerprint: Option<u64>,
+    pub last_sync: Option<String>,
+}
+
+impl Default for DestinationRecord {
+    fn default() -> Self {
+        Self {
+            album: AlbumId(0),
+            config: DestinationConfig { kind: DestinationKind::LocalFolder, root: String::new(), path: String::new() },
+            album_id: String::new(),
+            ledger: Ledger::default(),
+            photos: Vec::new(),
+            fingerprint: 0,
+            verified_fingerprint: None,
+            last_sync: None,
+        }
+    }
+}
+
+/// Device-local destination bookkeeping. Rebuildable from destination manifests, except pending
+/// unsynced changes in the catalog.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Destinations {
+    pub records: Vec<DestinationRecord>,
+}
+
+impl Destinations {
+    pub fn record(&self, id: AlbumId) -> Option<&DestinationRecord> {
+        self.records.iter().find(|r| r.album == id)
+    }
+    pub fn record_mut(&mut self, id: AlbumId) -> Option<&mut DestinationRecord> {
+        self.records.iter_mut().find(|r| r.album == id)
+    }
+    pub fn by_album_uuid(&self, album_id: &str) -> Option<&DestinationRecord> {
+        self.records.iter().find(|r| r.album_id == album_id)
+    }
+    pub fn upsert(&mut self, album: AlbumId, mut record: DestinationRecord) {
+        record.album = album;
+        match self.records.iter_mut().find(|r| r.album == album) {
+            Some(slot) => *slot = record,
+            None => self.records.push(record),
+        }
+    }
+    pub fn remove(&mut self, album: AlbumId) {
+        self.records.retain(|r| r.album != album);
+    }
+}
+
+/// Storage operations the host performs for a destination.
+///
+/// `root`/`path` are passed separately so discovery can list a root before an album folder is
+/// chosen. Implementations must never overwrite an existing object: the catalog's
+/// [`DestinationStorage`] relies on that for immutable, checksum-addressed commits.
+pub trait DestinationIo: Send + Sync {
+    fn storage(&self, kind: DestinationKind, root: &str, path: &str) -> std::result::Result<Box<dyn DestinationStorage>, String>;
+    /// Read a photo's original (the source URI/path the catalog holds).
+    fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String>;
+    /// A device-local source path for a destination object (an Android document URI, or a file
+    /// path): stored as the photo's fallback so it is read when the SD card is gone.
+    fn uri_for(&self, kind: DestinationKind, root: &str, path: &str, relative: &str) -> std::result::Result<String, String>;
+}
+
+/// The native backend: destination folders are ordinary directories.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LocalDestinationIo;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DestinationIo for LocalDestinationIo {
+    fn storage(&self, kind: DestinationKind, root: &str, path: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
+        kind.supported().map_err(|e| e.to_string())?;
+        let base = safe_join(Path::new(root), path)?;
+        Ok(Box::new(LocalStorage { base }))
+    }
+    fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+        std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    }
+    fn uri_for(&self, kind: DestinationKind, root: &str, path: &str, relative: &str) -> std::result::Result<String, String> {
+        kind.supported().map_err(|e| e.to_string())?;
+        let base = safe_join(Path::new(root), path)?;
+        let joined = safe_join(&base, relative)?;
+        Ok(joined.to_string_lossy().to_string())
+    }
+}
+
+/// Join `path` below `base`, refusing absolute or escaping components. Never used on untrusted
+/// manifest paths alone: `destination::validate_path` checks those first.
+#[cfg(not(target_arch = "wasm32"))]
+fn safe_join(base: &Path, path: &str) -> std::result::Result<PathBuf, String> {
+    let mut out = base.to_path_buf();
+    if path.is_empty() {
+        return Ok(out);
+    }
+    destination::validate_path(path).map_err(|e| e.to_string())?;
+    for part in path.split('/') {
+        if part.is_empty() {
+            return Err("Empty destination path component".into());
+        }
+        out.push(part);
+    }
+    if out.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Unsafe destination path".into());
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LocalStorage {
+    base: PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalStorage {
+    fn path(&self, path: &str) -> std::result::Result<PathBuf, destination::Error> {
+        safe_join(&self.base, path).map_err(destination::Error::Invalid)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DestinationStorage for LocalStorage {
+    fn list(&self, path: &str) -> std::result::Result<Vec<String>, destination::Error> {
+        let dir = self.path(path)?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(destination::Error::Io(e)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+    fn read(&self, path: &str) -> std::result::Result<Box<dyn Read + Send>, destination::Error> {
+        let target = self.path(path)?;
+        match std::fs::File::open(&target) {
+            Ok(file) => Ok(Box::new(std::io::BufReader::new(file))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(destination::Error::Missing(path.into())),
+            Err(e) => Err(destination::Error::Io(e)),
+        }
+    }
+    fn write_new(&mut self, path: &str, source: &mut dyn Read) -> std::result::Result<(), destination::Error> {
+        let target = self.path(path)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+        std::io::copy(source, &mut file)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    fn remove(&mut self, path: &str) -> std::result::Result<(), destination::Error> {
+        match std::fs::remove_file(self.path(path)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(destination::Error::Missing(path.into())),
+            Err(e) => Err(destination::Error::Io(e)),
+        }
+    }
+}
+
+/// Status shown by `destination.status`, the sidebar dot and album details.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DestinationStatus {
+    pub album: AlbumId,
+    pub dot: SyncDot,
+    pub label: String,
+    pub kind: DestinationKind,
+    pub path: String,
+    /// `completed_bytes / total_bytes` when known.
+    pub progress: f64,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub verified_files: usize,
+    pub revision: u64,
+    pub verified_revision: Option<u64>,
+    /// Destination availability, separate from the last verified sync state.
+    pub available: Option<bool>,
+    pub paused: bool,
+    pub conflict: bool,
+    pub error: Option<String>,
+    pub last_sync: Option<String>,
+}
+
+// ------------------------------------------------------------------------- item fingerprints
+
+fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn json_bytes<T: Serialize>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_default()
+}
+
+/// What a destination copy must match: ratings, flags, labels, metadata, develop settings, masks
+/// (through the develop hash) and the file's content identity. Source paths and local flags are
+/// excluded: moving a card and reimporting a record must not demand a resync.
+pub fn photo_fingerprint(photo: &Photo) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    hash = fnv(hash, photo.file_name.as_bytes());
+    hash = fnv(hash, &photo.file_size.to_le_bytes());
+    hash = fnv(hash, photo.content_hash.as_deref().unwrap_or("").as_bytes());
+    hash = fnv(hash, &[photo.rating]);
+    hash = fnv(hash, &json_bytes(&photo.flag));
+    hash = fnv(hash, &json_bytes(&photo.label));
+    hash = fnv(hash, photo.captured.as_deref().unwrap_or("").as_bytes());
+    hash = fnv(hash, photo.edited.as_deref().unwrap_or("").as_bytes());
+    hash = fnv(hash, &photo.develop.hash64().to_le_bytes());
+    hash = fnv(hash, &json_bytes(&photo.meta));
+    hash
+}
+
+pub fn album_fingerprint(catalog: &lightcraft_catalog::Catalog, album: AlbumId) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for id in catalog.album_photos(album) {
+        let Some(photo) = catalog.photo(id) else { continue };
+        if !photo.in_library() {
+            continue;
+        }
+        hash = fnv(hash, &id.0.to_le_bytes());
+        hash = fnv(hash, &photo_fingerprint(photo).to_le_bytes());
+    }
+    hash
+}
+
+// ------------------------------------------------------------------------------- session API
+
+fn io_or_error(s: &Session) -> Result<Arc<dyn DestinationIo>> {
+    s.destination_io.clone().ok_or_else(|| EngineError::Other("Destination storage is unavailable in this build".into()))
+}
+
+fn parse_kind(value: &str) -> Result<DestinationKind> {
+    match value {
+        "localFolder" | "local" => Ok(DestinationKind::LocalFolder),
+        "ugreenLink" | "nas" => Ok(DestinationKind::UgreenLink),
+        other => Err(EngineError::Other(format!("Unknown destination kind `{other}`"))),
+    }
+}
+
+fn album_id_param(p: &Value, cmd: &str) -> Result<AlbumId> {
+    p.get("id").and_then(Value::as_u64).map(AlbumId).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "missing album `id`".into() })
+}
+
+fn config_param(p: &Value) -> Result<DestinationConfig> {
+    let kind = parse_kind(p.get("kind").and_then(Value::as_str).unwrap_or("localFolder"))?;
+    let root = p.get("root").and_then(Value::as_str).or_else(|| p.get("locator").and_then(Value::as_str)).unwrap_or_default();
+    let album = p.get("name").and_then(Value::as_str).unwrap_or("Album");
+    let path = p.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| safe_folder_name(album));
+    Ok(DestinationConfig { kind, root: root.to_string(), path })
+}
+
+/// A user-friendly but safe destination folder name (`Vietnam — Hanoi` → `Vietnam — Hanoi`; path
+/// separators, control characters and a trailing dot/space become `-`).
+pub fn safe_folder_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        let ch = match ch {
+            '/' | '\\' | ':' | '%' | '?' | '#' | '*' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        };
+        out.push(ch);
+        if out.chars().count() >= 120 {
+            break;
+        }
+    }
+    let out = out.trim().trim_end_matches([' ', '.']).to_string();
+    if out.is_empty() { "Album".into() } else { out }
+}
+
+impl Session {
+    pub fn set_destination_io(&mut self, io: Arc<dyn DestinationIo>) {
+        self.destination_io = Some(io);
+    }
+
+    pub fn destination_record(&self, id: AlbumId) -> Option<&DestinationRecord> {
+        self.destinations.record(id)
+    }
+
+    /// The album's dot, or `None` when it has no destination. Cheap: no destination I/O.
+    pub fn destination_dot(&self, id: AlbumId) -> Option<SyncDot> {
+        self.destination_record(id).map(|r| self.destination_dot_of(r))
+    }
+
+    fn destination_dot_of(&self, record: &DestinationRecord) -> SyncDot {
+        let ledger = &record.ledger;
+        if !ledger.started {
+            SyncDot::Grey
+        } else if ledger.verified_revision == Some(ledger.revision)
+            && ledger.committed_token.is_some()
+            && ledger.error.is_none()
+            && !ledger.conflict
+            && record.verified_fingerprint == Some(record.fingerprint)
+        {
+            SyncDot::Green
+        } else {
+            SyncDot::Orange
+        }
+    }
+
+    fn destination_label(&self, record: &DestinationRecord) -> String {
+        match self.destination_dot_of(record) {
+            SyncDot::Grey => "Not synced".into(),
+            SyncDot::Green => "Synced".into(),
+            SyncDot::Orange if record.ledger.conflict => "Conflict — both versions preserved".into(),
+            SyncDot::Orange if record.ledger.paused => "Paused".into(),
+            SyncDot::Orange if record.ledger.error.is_some() => "Sync failed — retry".into(),
+            SyncDot::Orange if record.ledger.available == Some(false) => "Waiting for destination".into(),
+            SyncDot::Orange if record.ledger.total_bytes > 0 && record.ledger.completed_bytes < record.ledger.total_bytes => {
+                let percent = record.ledger.completed_bytes.saturating_mul(100) / record.ledger.total_bytes;
+                format!("Syncing {percent}%")
+            }
+            SyncDot::Orange => "Syncing".into(),
+        }
+    }
+
+    pub fn destination_status(&self, id: AlbumId) -> Option<DestinationStatus> {
+        let record = self.destination_record(id)?;
+        let ledger = &record.ledger;
+        let progress = if ledger.total_bytes == 0 { 0.0 } else { (ledger.completed_bytes as f64 / ledger.total_bytes as f64).clamp(0.0, 1.0) };
+        Some(DestinationStatus {
+            album: id,
+            dot: self.destination_dot_of(record),
+            label: self.destination_label(record),
+            kind: record.config.kind,
+            path: record.config.path.clone(),
+            progress,
+            completed_bytes: ledger.completed_bytes,
+            total_bytes: ledger.total_bytes,
+            verified_files: ledger.verified_files,
+            revision: ledger.revision,
+            verified_revision: ledger.verified_revision,
+            available: ledger.available,
+            paused: ledger.paused,
+            conflict: ledger.conflict,
+            error: ledger.error.clone(),
+            last_sync: record.last_sync.clone(),
+        })
+    }
+
+    /// Recompute each destination album's fingerprint and turn a green album orange as soon as an
+    /// edit, rating, metadata change or membership change makes the destination stale. Cheap: only
+    /// destination albums are walked, and only their binding list.
+    pub fn refresh_destination_fingerprints(&mut self) {
+        let mut dirty = false;
+        let albums: Vec<AlbumId> = self.destinations.records.iter().map(|r| r.album).collect();
+        for album in albums {
+            let fingerprint = album_fingerprint(&self.catalog, album);
+            if let Some(record) = self.destinations.record_mut(album)
+                && record.fingerprint != fingerprint
+            {
+                record.fingerprint = fingerprint;
+                dirty = true;
+            }
+        }
+        if dirty {
+            if let Err(e) = self.save_destinations() {
+                log::error!("destinations: {e}");
+            }
+            // The sidebar and album views cache by catalog revision; the dot is read directly.
+            self.catalog.revision = self.catalog.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn save_destinations(&mut self) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.destinations).map_err(|e| EngineError::Other(format!("destinations: {e}")))?;
+        let Some(lib) = self.library.as_mut() else { return Ok(()) };
+        if lib.blocked.contains(&STORE_FILE) {
+            return Err(EngineError::Other(format!("destinations: {STORE_FILE} couldn't be read when the library opened, so it isn't overwritten")));
+        }
+        lib.files.write_atomic(STORE_FILE, &bytes).map_err(|e| EngineError::Other(format!("destinations: {e}")))
+    }
+
+    /// `destination.configure`: bind an album to a destination folder. Keeps the portable identity
+    /// and verified revision when the same folder is chosen again.
+    pub fn destination_configure(&mut self, p: &Value) -> Result<Value> {
+        let cmd = "destination.configure";
+        let id = album_id_param(p, cmd)?;
+        let album = self.catalog.album(id).ok_or_else(|| EngineError::Other("No such album".into()))?;
+        if album.folder || album.is_smart() {
+            return Err(EngineError::Other("Only a regular album can sync to a destination".into()));
+        }
+        let config = config_param(p)?;
+        config.validate().map_err(EngineError::Other)?;
+        let fingerprint = album_fingerprint(&self.catalog, id);
+        let existing = self.destination_record(id).cloned();
+        let changed = existing.as_ref().is_none_or(|r| r.config != config);
+        let record = match existing {
+            Some(mut r) => {
+                if changed {
+                    r.config = config;
+                    r.ledger.started = false;
+                    r.ledger.verified_revision = None;
+                    r.ledger.committed_token = None;
+                    r.verified_fingerprint = None;
+                }
+                r
+            }
+            None => {
+                let mut r = DestinationRecord { config, album_id: destination::new_id(), ..Default::default() };
+                r.ledger.revision = 1;
+                r
+            }
+        };
+        let record = DestinationRecord { fingerprint, ..record };
+        let mut stored = record.clone();
+        if stored.album_id.is_empty() {
+            stored.album_id = destination::new_id();
+        }
+        self.destinations.upsert(id, stored.clone());
+        self.save_destinations()?;
+        Ok(self.destination_status(id).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null))
+    }
+
+    /// `destination.status`: the persisted sync ledger (no destination I/O).
+    pub fn destination_status_value(&self, p: &Value) -> Result<Value> {
+        let id = album_id_param(p, "destination.status")?;
+        self.destination_status(id)
+            .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
+            .ok_or_else(|| EngineError::Other("This album has no destination".into()))
+    }
+
+    /// `destination.refresh`: ask the destination whether the album is available, keeping that
+    /// answer separate from the last verified sync state.
+    pub fn destination_refresh(&mut self, p: &Value) -> Result<Value> {
+        let id = album_id_param(p, "destination.refresh")?;
+        let record = self.destination_record(id).cloned().ok_or_else(|| EngineError::Other("This album has no destination".into()))?;
+        let available = destination_available(&io_or_error(self)?, &record.config);
+        if let Some(record) = self.destinations.record_mut(id) {
+            record.ledger.available = Some(available);
+        }
+        self.save_destinations()?;
+        self.destination_status_value(p)
+    }
+
+    /// `destination.sync`: write every original and edit document to immutable destination paths,
+    /// verify them by readback SHA-256, then publish the manifest commit. Green only after all of
+    /// that, and no pending work.
+    pub fn destination_sync(&mut self, p: &Value) -> Result<Value> {
+        let id = album_id_param(p, "destination.sync")?;
+        let result = self.destination_sync_inner(id, p);
+        if let Err(e) = &result {
+            if let Some(record) = self.destinations.record_mut(id) {
+                record.ledger.started = true;
+                record.ledger.error = Some(e.to_string());
+                record.ledger.conflict = e.to_string().contains("Concurrent manifest");
+                record.ledger.available = Some(false);
+            }
+            if let Err(save) = self.save_destinations() {
+                log::error!("destinations: {save}");
+            }
+        }
+        result
+    }
+
+    fn destination_sync_inner(&mut self, id: AlbumId, _p: &Value) -> Result<Value> {
+        let io = io_or_error(self)?;
+        let mut record =
+            self.destination_record(id).cloned().ok_or_else(|| EngineError::Other("Configure a destination for this album first".into()))?;
+        record.config.validate().map_err(EngineError::Other)?;
+        if record.album_id.is_empty() {
+            record.album_id = destination::new_id();
+        }
+        let album = self.catalog.album(id).cloned().ok_or_else(|| EngineError::Other("No such album".into()))?;
+        let mut storage = io.storage(record.config.kind, &record.config.root, &record.config.path).map_err(EngineError::Other)?;
+        if let Some(record) = self.destinations.record_mut(id) {
+            record.ledger.started = true;
+            record.ledger.error = None;
+            record.ledger.conflict = false;
+            record.ledger.available = Some(true);
+        }
+
+        let head = match destination::read_head(storage.as_ref()) {
+            Ok(head) => Some(head),
+            Err(destination::Error::Missing(_)) => None,
+            Err(e @ destination::Error::Conflict(_)) => {
+                return Err(EngineError::Other(e.to_string()));
+            }
+            Err(e) => return Err(EngineError::Other(e.to_string())),
+        };
+        if let Some(head) = &head
+            && head.manifest.album_id != record.album_id
+        {
+            return Err(EngineError::Other("The destination album has a different identity; refusing to overwrite it".into()));
+        }
+        let mut manifest = match &head {
+            Some(head) => head.manifest.clone(),
+            None => {
+                let mut manifest = Manifest::new(&album.name, &(self.clock)());
+                manifest.album_id = record.album_id.clone();
+                manifest
+            }
+        };
+        manifest.name = album.name.clone();
+        manifest.revision = if head.is_some() {
+            manifest.revision.checked_add(1).ok_or_else(|| EngineError::Other("Album revision limit reached".into()))?
+        } else {
+            1
+        };
+        manifest.photos.clear();
+
+        let mut bounds = Vec::new();
+        let mut total = 0u64;
+        for photo_id in self.catalog.album_photos(id) {
+            let Some(photo) = self.catalog.photo(photo_id).cloned() else { continue };
+            if !photo.in_library() {
+                continue;
+            }
+            let fingerprint = photo_fingerprint(&photo);
+            let old = record.photos.iter().find(|b| b.catalog_id == photo_id).cloned();
+            let mut bound = match old {
+                Some(b) => b,
+                None => BoundPhoto {
+                    catalog_id: photo_id,
+                    photo_id: destination::new_id(),
+                    original_path: String::new(),
+                    edit_path: String::new(),
+                    sha256: String::new(),
+                    edit_sha256: String::new(),
+                    byte_size: 0,
+                    edit_revision: 0,
+                    fingerprint: 0,
+                },
+            };
+            total = total.saturating_add(photo.file_size);
+            let bytes = read_photo_bytes(&io, &photo)?;
+            let hash = destination::sha256(&bytes);
+            let size = bytes.len() as u64;
+            if bound.sha256 != hash || bound.byte_size != size || bound.original_path.is_empty() {
+                let ext: String = photo.file_name.rsplit('.').next().unwrap_or("bin").chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+                bound.original_path = format!("originals/{}-{}.{}", bound.photo_id, &hash[..16.min(hash.len())], ext);
+                destination::write_verified(storage.as_mut(), &bound.original_path, &bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+                bound.sha256 = hash;
+                bound.byte_size = size;
+            } else {
+                // an interrupted retry: the content-addressed object may already be there
+                destination::write_verified(storage.as_mut(), &bound.original_path, &bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+            }
+            let edit = EditDocument {
+                schema_version: 1,
+                photo_id: bound.photo_id.clone(),
+                revision: 1,
+                base_revision: 0,
+                photo: destination::portable_snapshot(&photo),
+            };
+            let mut edit_changed = false;
+            if bound.edit_revision == 0 {
+                bound.edit_revision = 1;
+                bound.fingerprint = fingerprint;
+                edit_changed = true;
+            } else if bound.fingerprint != fingerprint || bound.edit_sha256.is_empty() {
+                bound.edit_revision = bound.edit_revision.saturating_add(1).max(2);
+                bound.fingerprint = fingerprint;
+                edit_changed = true;
+            }
+            if edit_changed || bound.edit_path.is_empty() {
+                bound.edit_path = format!("edits/{}-r{}.json", bound.photo_id, bound.edit_revision);
+            }
+            let doc = EditDocument { revision: bound.edit_revision, base_revision: bound.edit_revision.saturating_sub(1), ..edit };
+            let edit_bytes = serde_json::to_vec_pretty(&doc).map_err(|e| EngineError::Other(format!("edit document: {e}")))?;
+            destination::write_verified(storage.as_mut(), &bound.edit_path, &edit_bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+            bound.edit_sha256 = destination::sha256(&edit_bytes);
+            manifest.photos.push(PortablePhoto {
+                id: bound.photo_id.clone(),
+                filename: photo.file_name.clone(),
+                original_path: bound.original_path.clone(),
+                byte_size: bound.byte_size,
+                sha256: bound.sha256.clone(),
+                edit_path: bound.edit_path.clone(),
+                edit_sha256: bound.edit_sha256.clone(),
+            });
+            bounds.push(bound);
+        }
+
+        let parent = head.as_ref().map(|h| h.token.clone());
+        let published = destination::publish(storage.as_mut(), &manifest, parent.as_deref()).map_err(|e| EngineError::Other(e.to_string()))?;
+
+        // The verified originals are now readable when the source card is gone.
+        let mut ops = Vec::new();
+        for bound in &bounds {
+            if let Ok(uri) = io.uri_for(record.config.kind, &record.config.root, &record.config.path, &bound.original_path) {
+                ops.push(Op::SetFallback { id: bound.catalog_id, source: Some(Source::File { path: uri }) });
+            }
+        }
+        if !ops.is_empty() {
+            self.commit("Sync Album to Destination", Op::Batch { ops })?;
+        }
+
+        let fingerprint = album_fingerprint(&self.catalog, id);
+        record.photos = bounds;
+        record.fingerprint = fingerprint;
+        record.verified_fingerprint = Some(fingerprint);
+        record.last_sync = Some((self.clock)());
+        record.ledger.revision = manifest.revision;
+        record.ledger.verified_revision = Some(manifest.revision);
+        record.ledger.committed_token = Some(published.token.clone());
+        record.ledger.completed_bytes = total;
+        record.ledger.total_bytes = total;
+        record.ledger.verified_files = manifest.photos.len();
+        record.ledger.available = Some(true);
+        record.ledger.started = true;
+        record.ledger.error = None;
+        record.ledger.conflict = false;
+        self.destinations.upsert(id, record.clone());
+        self.save_destinations()?;
+        Ok(json!({
+            "album": id.0,
+            "albumId": record.album_id,
+            "revision": manifest.revision,
+            "commit": published.token,
+            "files": manifest.photos.len(),
+            "bytes": total,
+            "dot": SyncDot::Green,
+            "label": "Synced",
+        }))
+    }
+
+    /// `destination.release`: only when the album is green and available, and never against the
+    /// destination. App-managed copies inside the library's `Originals/` can be removed once the
+    /// photo reads from its verified destination fallback; SD-card files are never deleted here.
+    pub fn destination_release(&mut self, p: &Value) -> Result<Value> {
+        let id = album_id_param(p, "destination.release")?;
+        if p.get("deleteSource").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(EngineError::Other("Deleting SD-card files is a separate destructive action and is not enabled in this build".into()));
+        }
+        let record = self.destination_record(id).cloned().ok_or_else(|| EngineError::Other("This album has no destination".into()))?;
+        if self.destination_dot_of(&record) != SyncDot::Green || record.ledger.available != Some(true) {
+            return Err(EngineError::Other("Release is blocked until every original and edit is verified at the destination".into()));
+        }
+        if !p.get("deleteAppCopies").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(json!({ "released": [], "removed": 0 }));
+        }
+        let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) else {
+            return Ok(json!({ "released": [], "removed": 0 }));
+        };
+        let originals = lib.originals_dir();
+        let mut ops = Vec::new();
+        let mut remove = Vec::new();
+        let mut failed = Vec::new();
+        for bound in &record.photos {
+            let Some(photo) = self.catalog.photo(bound.catalog_id).cloned() else { continue };
+            let Source::File { path } = &photo.source else { continue };
+            let file = Path::new(path);
+            if !file.starts_with(&originals) {
+                continue;
+            }
+            let Some(Source::File { path: fallback }) = &photo.fallback else {
+                failed.push(json!({"id": bound.catalog_id.0, "reason": "no verified destination fallback"}));
+                continue;
+            };
+            ops.push(Op::Relink {
+                id: bound.catalog_id,
+                file_name: photo.file_name.clone(),
+                source: Source::File { path: fallback.clone() },
+                format: None,
+            });
+            ops.push(Op::SetFallback { id: bound.catalog_id, source: None });
+            remove.push((bound.catalog_id.0, file.to_path_buf()));
+        }
+        // Point the catalog at the destination first: a failed save must never leave records on
+        // files that no longer exist.
+        if !ops.is_empty() {
+            self.commit("Release Local Copies", Op::Batch { ops })?;
+        }
+        let mut released = Vec::new();
+        for (id, file) in remove {
+            match std::fs::remove_file(&file) {
+                Ok(()) => released.push(id),
+                Err(e) => failed.push(json!({"id": id, "reason": e.to_string()})),
+            }
+        }
+        Ok(json!({ "released": released, "failed": failed, "removed": released.len() }))
+    }
+
+    /// `destination.discover`: album manifests directly below a destination root.
+    pub fn destination_discover(&self, p: &Value) -> Result<Value> {
+        let kind = parse_kind(p.get("kind").and_then(Value::as_str).unwrap_or("localFolder"))?;
+        kind.supported().map_err(|e| EngineError::Other(e.to_string()))?;
+        let root = p.get("root").and_then(Value::as_str).or_else(|| p.get("locator").and_then(Value::as_str)).unwrap_or_default();
+        if root.trim().is_empty() {
+            return Err(EngineError::Other("Choose a destination folder".into()));
+        }
+        let io = io_or_error(self)?;
+        let storage = io.storage(kind, root, "").map_err(EngineError::Other)?;
+        let mut found = Vec::new();
+        let mut names = storage.list("").map_err(|e| EngineError::Other(e.to_string()))?;
+        // an album folder may be the root itself
+        names.insert(0, String::new());
+        for name in names {
+            let path = if name.is_empty() { "album.json".to_string() } else { format!("{name}/album.json") };
+            let Ok(bytes) = destination::read_metadata(storage.as_ref(), &path) else { continue };
+            let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else { continue };
+            if manifest.validate().is_err() {
+                continue;
+            }
+            found.push(json!({
+                "path": if name.is_empty() { "" } else { name.as_str() },
+                "albumId": manifest.album_id,
+                "name": manifest.name,
+                "photos": manifest.photos.len(),
+                "revision": manifest.revision,
+            }));
+            if found.len() >= 10_000 {
+                break;
+            }
+        }
+        Ok(Value::Array(found))
+    }
+
+    /// `destination.addExisting`: restore an album from its destination manifest and edit
+    /// documents without copying originals into app storage. Photos read from the destination.
+    pub fn destination_add_existing(&mut self, p: &Value) -> Result<Value> {
+        let io = io_or_error(self)?;
+        let config = config_param(p)?;
+        config.validate().map_err(EngineError::Other)?;
+        let storage = io.storage(config.kind, &config.root, &config.path).map_err(EngineError::Other)?;
+        let head = destination::read_head(storage.as_ref()).map_err(|e| EngineError::Other(e.to_string()))?;
+        destination::verify_assets(storage.as_ref(), &head.manifest).map_err(|e| EngineError::Other(e.to_string()))?;
+        let album_uuid = head.manifest.album_id.clone();
+
+        // Upsert by portable album identity, never by name or path.
+        let existing_album =
+            self.destinations.records.iter().find(|r| r.album_id == album_uuid).map(|r| r.album).filter(|id| self.catalog.album(*id).is_some());
+        let album_id = existing_album.unwrap_or_else(|| self.catalog.alloc_album_id());
+        let mut ops: Vec<Op> = Vec::new();
+        if existing_album.is_none() {
+            ops.push(Op::AddAlbum { album: lightcraft_catalog::Album::new(album_id, head.manifest.name.clone()) });
+        }
+        let existing_binding = self.destinations.by_album_uuid(&album_uuid).map(|r| r.photos.clone()).unwrap_or_default();
+        let existing_photos: Vec<PhotoId> = self.catalog.album_photos(album_id);
+        let mut photos = Vec::new();
+        for portable in &head.manifest.photos {
+            // Upsert by the portable photo identity: re-adding an album must not duplicate photos.
+            if let Some(bound) = existing_binding.iter().find(|b| b.photo_id == portable.id)
+                && let Some(old) = self.catalog.photo(bound.catalog_id)
+                && existing_photos.contains(&old.id)
+            {
+                photos.push(old.id);
+                continue;
+            }
+            let doc_bytes = destination::read_metadata(storage.as_ref(), &portable.edit_path).map_err(|e| EngineError::Other(e.to_string()))?;
+            let doc: EditDocument = serde_json::from_slice(&doc_bytes).map_err(|e| EngineError::Other(format!("edit document: {e}")))?;
+            doc.validate(&portable.id).map_err(|e| EngineError::Other(e.to_string()))?;
+            let source = io.uri_for(config.kind, &config.root, &config.path, &portable.original_path).map_err(EngineError::Other)?;
+            let id = self.catalog.alloc_photo_id();
+            let mut photo = doc.photo;
+            photo.id = id;
+            photo.source = Source::File { path: source };
+            photo.fallback = None;
+            photo.file_name = portable.filename.clone();
+            photo.file_size = portable.byte_size;
+            photo.local = false;
+            photos.push(id);
+            ops.push(Op::AddPhoto { photo: Box::new(photo) });
+        }
+        ops.push(Op::SetAlbumPhotos { id: album_id, photos: photos.clone() });
+        if !ops.is_empty() {
+            self.commit("Add Album from Destination", Op::Batch { ops })?;
+        }
+        let fingerprint = album_fingerprint(&self.catalog, album_id);
+        let mut record = DestinationRecord {
+            config,
+            album_id: album_uuid.clone(),
+            photos: head
+                .manifest
+                .photos
+                .iter()
+                .zip(&photos)
+                .map(|(p, catalog_id)| BoundPhoto {
+                    catalog_id: *catalog_id,
+                    photo_id: p.id.clone(),
+                    original_path: p.original_path.clone(),
+                    edit_path: p.edit_path.clone(),
+                    sha256: p.sha256.clone(),
+                    edit_sha256: p.edit_sha256.clone(),
+                    byte_size: p.byte_size,
+                    edit_revision: 1,
+                    fingerprint: self.catalog.photo(*catalog_id).map(|p| photo_fingerprint(p)).unwrap_or(fingerprint),
+                })
+                .collect(),
+            fingerprint,
+            verified_fingerprint: Some(fingerprint),
+            last_sync: Some((self.clock)()),
+            ..Default::default()
+        };
+        record.ledger.started = true;
+        record.ledger.revision = head.manifest.revision;
+        record.ledger.verified_revision = Some(head.manifest.revision);
+        record.ledger.committed_token = Some(head.token);
+        record.ledger.total_bytes = head.manifest.photos.iter().map(|p| p.byte_size).sum();
+        record.ledger.completed_bytes = record.ledger.total_bytes;
+        record.ledger.verified_files = head.manifest.photos.len();
+        record.ledger.available = Some(true);
+        self.destinations.upsert(album_id, record);
+        self.save_destinations()?;
+        Ok(json!({ "album": album_id.0, "albumId": album_uuid, "photos": photos.len(), "revision": head.manifest.revision }))
+    }
+}
+
+fn destination_available(io: &Arc<dyn DestinationIo>, config: &DestinationConfig) -> bool {
+    io.storage(config.kind, &config.root, &config.path).is_ok_and(|s| s.list("").is_ok())
+}
+
+/// Read the photo's original from its source, else from its verified destination fallback.
+fn read_photo_bytes(io: &Arc<dyn DestinationIo>, photo: &Photo) -> Result<Vec<u8>> {
+    if let Source::File { path } = &photo.source
+        && let Ok(bytes) = io.read_source(path)
+    {
+        return Ok(bytes);
+    }
+    if let Some(Source::File { path }) = &photo.fallback
+        && let Ok(bytes) = io.read_source(path)
+    {
+        return Ok(bytes);
+    }
+    Err(EngineError::Other(format!("Can't read the original of {}", photo.file_name)))
+}
+
+/// Exposed for `destinations.json` loading in [`crate::library`].
+pub(crate) type StoredDestinations = Destinations;
+
+/// A read-only view used by tests and hosts to list configured albums.
+pub fn destination_records(session: &Session) -> BTreeMap<AlbumId, DestinationRecord> {
+    session.destinations.records.iter().map(|r| (r.album, r.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests;

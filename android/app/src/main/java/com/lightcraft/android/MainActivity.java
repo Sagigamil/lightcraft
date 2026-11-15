@@ -19,7 +19,7 @@ import java.util.concurrent.*;
 
 /** Only platform services live here. All editing and UI code lives in Rust. */
 public final class MainActivity extends NativeActivity {
-    private static final int OPEN = 101, DESTINATION = 102, SAVE = 103;
+    private static final int OPEN = 101, DESTINATION = 102, SAVE = 103, ALBUM_DESTINATION = 104;
     private final ConcurrentLinkedQueue<JSONObject> events = new ConcurrentLinkedQueue<>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Object sourceLock = new Object();
@@ -85,11 +85,17 @@ public final class MainActivity extends NativeActivity {
         try {
             int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             getContentResolver().takePersistableUriPermission(uri, flags);
-            prefs.edit().putString(request == OPEN ? "source" : "destination", uri.toString()).commit();
-            if (request == OPEN) scan(uri, album); else {
-                prefs.edit().putBoolean("createDocument", false).apply();
-                event("destination", uri.toString());
-                event("notice", "Export folder selected. Open File > Export to save photos.");
+            if (request == ALBUM_DESTINATION) {
+                // The destination album root: LightCraft creates one folder per album below it.
+                prefs.edit().putString("albumDestination", uri.toString()).commit();
+                event("albumDestination", uri.toString());
+            } else {
+                prefs.edit().putString(request == OPEN ? "source" : "destination", uri.toString()).commit();
+                if (request == OPEN) scan(uri, album); else {
+                    prefs.edit().putBoolean("createDocument", false).apply();
+                    event("destination", uri.toString());
+                    event("notice", "Export folder selected. Open File > Export to save photos.");
+                }
             }
         } catch (Exception e) { event("error", "Folder permission: " + e); }
     }
@@ -123,6 +129,82 @@ public final class MainActivity extends NativeActivity {
             }
         }
     }
+    /** Resolve a relative path below a persisted SAF tree, one display-name component at a time. */
+    private Uri resolveDestination(Uri tree, String path) throws Exception {
+        String docId = DocumentsContract.getTreeDocumentId(tree);
+        if (path != null && !path.isEmpty()) {
+            for (String part : path.split("/")) {
+                if (part.isEmpty() || part.equals(".") || part.equals(".."))
+                    throw new IOException("Unsafe destination path");
+                String next = null;
+                String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME};
+                try (Cursor c = getContentResolver().query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId), cols, null, null, null)) {
+                    if (c == null) throw new IOException("Provider returned no directory listing");
+                    while (c.moveToNext()) {
+                        if (part.equals(c.getString(1))) { next = c.getString(0); break; }
+                    }
+                }
+                if (next == null) throw new FileNotFoundException(path);
+                docId = next;
+            }
+        }
+        return DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+    }
+
+    /** Like {@link #resolveDestination}, but creates missing directories (never replaces a file). */
+    private Uri ensureDestinationDir(Uri tree, String path) throws Exception {
+        String docId = DocumentsContract.getTreeDocumentId(tree);
+        if (path == null || path.isEmpty()) return DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+        for (String part : path.split("/")) {
+            if (part.isEmpty() || part.equals(".") || part.equals(".."))
+                throw new IOException("Unsafe destination path");
+            String next = null;
+            String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE};
+            try (Cursor c = getContentResolver().query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId), cols, null, null, null)) {
+                if (c == null) throw new IOException("Provider returned no directory listing");
+                while (c.moveToNext()) {
+                    if (part.equals(c.getString(1))) {
+                        if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)))
+                            throw new IOException("Destination path component is a file: " + part);
+                        next = c.getString(0); break;
+                    }
+                }
+            }
+            if (next == null) {
+                Uri dir = DocumentsContract.createDocument(getContentResolver(),
+                    DocumentsContract.buildDocumentUriUsingTree(tree, docId), DocumentsContract.Document.MIME_TYPE_DIR, part);
+                if (dir == null) throw new IOException("Provider could not create folder " + part);
+                next = DocumentsContract.getDocumentId(dir);
+            }
+            docId = next;
+        }
+        return DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+    }
+
+    /** Write a new destination object; never overwrites one that exists. */
+    private Uri writeDestination(Uri tree, String path, File source) throws Exception {
+        int slash = path.lastIndexOf('/');
+        String parent = slash < 0 ? "" : path.substring(0, slash);
+        String name = slash < 0 ? path : path.substring(slash + 1);
+        if (name.isEmpty() || name.contains("/") || name.contains("\\") || name.equals(".") || name.equals(".."))
+            throw new IOException("Unsafe destination file name");
+        Uri dir = ensureDestinationDir(tree, parent);
+        try {
+            resolveDestination(tree, path);
+            throw new IOException("Destination object already exists: " + path);
+        } catch (FileNotFoundException expected) { /* new object */ }
+        Uri doc = DocumentsContract.createDocument(getContentResolver(), dir, mime(name), name);
+        if (doc == null) throw new IOException("Provider could not create " + name);
+        try {
+            copyToDocument(source, doc);
+        } catch (Exception e) {
+            try { DocumentsContract.deleteDocument(getContentResolver(), doc); } catch (Exception ignored) { }
+            throw e;
+        }
+        return doc;
+    }
+
     private File materialize(Uri uri) throws Exception {
         // Providers may supply pipes. Sequential streams work for both pipes and regular files.
         synchronized (sourceLock) {
@@ -389,6 +471,56 @@ public final class MainActivity extends NativeActivity {
                     try (Cursor c = getContentResolver().query(Uri.parse(q.getString("uri")), new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
                         r.put("exists", c != null && c.moveToFirst());
                     } break;
+                }
+                // ---- destination-backed albums (SAF). Relative paths never leave the tree.
+                case "albumDestination": picker(ALBUM_DESTINATION); break;
+                case "destList": {
+                    Uri tree = Uri.parse(q.getString("tree"));
+                    Uri dir = resolveDestination(tree, q.optString("path"));
+                    JSONArray names = new JSONArray();
+                    try (Cursor c = getContentResolver().query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(dir)),
+                            new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+                        if (c == null) throw new IOException("Provider returned no directory listing");
+                        while (c.moveToNext()) names.put(c.getString(0));
+                    }
+                    r.put("names", names); break;
+                }
+                case "destRead": {
+                    r.put("path", materialize(resolveDestination(Uri.parse(q.getString("tree")), q.getString("path"))).getAbsolutePath()); break;
+                }
+                case "destExists": {
+                    try {
+                        resolveDestination(Uri.parse(q.getString("tree")), q.getString("path"));
+                        r.put("exists", true);
+                    } catch (FileNotFoundException missing) {
+                        r.put("exists", false);
+                    }
+                    break;
+                }
+                case "destUri": {
+                    r.put("uri", resolveDestination(Uri.parse(q.getString("tree")), q.getString("path")).toString()); break;
+                }
+                case "destHash": {
+                    Uri uri = resolveDestination(Uri.parse(q.getString("tree")), q.getString("path"));
+                    MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                    long size = 0;
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IOException("Provider returned no stream");
+                        byte[] buf = new byte[65536]; int n;
+                        while ((n = in.read(buf)) != -1) { sha.update(buf, 0, n); size += n; }
+                    }
+                    r.put("size", size).put("sha256", hex(sha.digest())); break;
+                }
+                case "destWrite": {
+                    Uri target = writeDestination(Uri.parse(q.getString("tree")), q.getString("path"), new File(q.getString("source")));
+                    r.put("uri", target.toString()); break;
+                }
+                case "destDelete": {
+                    // Only used to replace an object this library wrote and found interrupted.
+                    Uri target = resolveDestination(Uri.parse(q.getString("tree")), q.getString("path"));
+                    if (!DocumentsContract.deleteDocument(getContentResolver(), target))
+                        throw new IOException("Provider could not remove the interrupted object");
+                    break;
                 }
                 case "export": r.put("uri", export(new File(q.getString("path")), q.getString("name")).toString()); break;
                 case "share": {

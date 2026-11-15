@@ -17,6 +17,7 @@ pub mod cmd;
 pub mod crs;
 pub mod crs_masks;
 pub mod demo;
+pub mod destinations;
 pub mod devices;
 pub mod export;
 pub mod files;
@@ -204,6 +205,10 @@ pub struct Session {
     pub active_spot: Option<usize>,
     /// The persistent library this session writes to (`None` = in-memory only).
     pub library: Option<library::Library>,
+    /// Device-local destination bindings and sync ledgers (persisted in `destinations.json`).
+    pub destinations: destinations::Destinations,
+    /// Storage operations for destination albums; the Android host installs its SAF backend.
+    pub destination_io: Option<std::sync::Arc<dyn destinations::DestinationIo>>,
     /// Identity of current library opening; refreshed only after a successful open.
     pub(crate) library_identity: Arc<()>,
     /// XMP sidecar preferences (persisted with the library).
@@ -296,6 +301,11 @@ impl Session {
             segmenter: segment::Segmenter::default(),
             active_spot: None,
             library: None,
+            destinations: destinations::Destinations::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            destination_io: Some(Arc::new(destinations::LocalDestinationIo)),
+            #[cfg(target_arch = "wasm32")]
+            destination_io: None,
             library_identity: Arc::new(()),
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
@@ -376,6 +386,11 @@ impl Session {
             if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
                 self.auto_write_sidecars(&self.pending_log[log_start..]);
             }
+        }
+        if self.depth == 0 && r.is_ok() {
+            // A green destination album turns orange as soon as an edit, rating or membership
+            // change leaves the destination copy stale.
+            self.refresh_destination_fingerprints();
         }
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success. When the command's own records

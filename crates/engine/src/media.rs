@@ -147,6 +147,8 @@ pub enum SourceRef {
         /// The photo's smart preview, used when the original can't be read (offline drive). The
         /// UI thread never checks whether the original is there; the render worker finds out.
         fallback: Option<std::path::PathBuf>,
+        /// A verified destination copy, tried when reading `path` fails (an ejected SD card).
+        alternate: Option<(String, Option<FileLoader>)>,
     },
     /// A smart preview standing in for a missing original.
     Smart {
@@ -163,11 +165,18 @@ impl SourceRef {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),
             SourceRef::Demo { scene, max_edge } => Arc::new(scene.render_fit(*max_edge)),
-            SourceRef::File { path, max_edge, loader, fallback } => {
-                let r = match loader {
+            SourceRef::File { path, max_edge, loader, fallback, alternate } => {
+                let load = |path: &str, loader: &Option<FileLoader>| match loader {
                     Some(l) => l(path, *max_edge).map(|(image, info)| DecodedSource::new(Arc::new(image), Some(info))),
                     None => Err(format!("no decoder available for {path}")),
                 };
+                let mut r = load(path, loader);
+                // Prefer the local source; when it cannot be read, use the verified destination copy.
+                if let Err(e) = &r
+                    && let Some((alt, alt_loader)) = alternate
+                {
+                    r = load(alt, alt_loader).map_err(|e2| format!("{e}; destination: {e2}"));
+                }
                 // An offline original renders from its smart preview (no decoder facts: header ones).
                 return match (r, fallback) {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -401,29 +410,41 @@ impl MediaCache {
         if let Some(a) = self.get_source(p.id, level) {
             return SourceRef::Loaded(Box::new(a));
         }
+        // The verified destination copy stands in for an offline source (the SD card was ejected).
+        let origin = read_source(p, &self.availability);
         // Procedural scenes have a nominal size: "full" is that size, not unbounded.
-        let max_edge = level.max_edge().min(match (&p.source, level) {
+        let max_edge = level.max_edge().min(match (origin, level) {
             (Source::Demo { .. }, SourceLevel::Full) => p.width.max(p.height).max(1) as usize,
             _ => usize::MAX,
         });
-        // the original is offline: its smart preview, when there is one. Only cached answers are
-        // used here (no file-system call on the UI thread in the app); an original not known to
-        // be offline is tried first and its smart preview is the render worker's fallback.
+        // the original is offline and has no destination copy: its smart preview, when there is
+        // one. Only cached answers are used here (no file-system call on the UI thread in the
+        // app); an original not known to be offline is tried first and its smart preview is the
+        // render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
+        if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir)
+            && p.fallback.is_none()
+        {
             let sp = dir.join(crate::smart::file_name(p));
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
                 return SourceRef::Smart { path: sp };
             }
-            let mut r = self.origin_ref(&p.source, max_edge);
+            let mut r = self.origin_ref(origin, max_edge);
             if let SourceRef::File { fallback, .. } = &mut r {
                 *fallback = Some(sp);
             }
             return r;
         }
-        self.origin_ref(&p.source, max_edge)
+        let mut r = self.origin_ref(origin, max_edge);
+        // The destination is a last-resort read: a reachable local original is always preferred.
+        if let (SourceRef::File { alternate, .. }, Some(Source::File { path })) = (&mut r, &p.fallback)
+            && origin != &p.source
+        {
+            *alternate = Some((path.clone(), self.file_loader.clone()));
+        }
+        r
     }
 
     /// How to load `origin` at most `max_edge` pixels long, ignoring decoded sources in memory (a
@@ -436,10 +457,12 @@ impl MediaCache {
                 }
                 match self.scenes.iter().find(|s| s.id == *scene) {
                     Some(s) => SourceRef::Demo { scene: Box::new(s.clone()), max_edge },
-                    None => SourceRef::File { path: format!("demo:{scene}"), max_edge, loader: None, fallback: None },
+                    None => SourceRef::File { path: format!("demo:{scene}"), max_edge, loader: None, fallback: None, alternate: None },
                 }
             }
-            Source::File { path } => SourceRef::File { path: path.clone(), max_edge, loader: self.file_loader.clone(), fallback: None },
+            Source::File { path } => {
+                SourceRef::File { path: path.clone(), max_edge, loader: self.file_loader.clone(), fallback: None, alternate: None }
+            }
         }
     }
 }
@@ -671,6 +694,17 @@ impl QuickJob {
     }
 }
 
+/// Where to read a photo's original: its source, unless that is known to be unavailable and a
+/// verified destination copy (a NAS or local-folder fallback) exists.
+pub fn read_source<'a>(p: &'a Photo, availability: &crate::availability::Availability) -> &'a Source {
+    if let (Source::File { path }, Some(fallback)) = (&p.source, &p.fallback)
+        && availability.is_offline(path)
+    {
+        return fallback;
+    }
+    &p.source
+}
+
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
     match (&p.content_hash, &p.source) {
@@ -719,6 +753,7 @@ impl crate::Session {
     ) -> Option<RenderJob> {
         let p = self.catalog.photo(id)?.clone();
         let level = SourceLevel::for_size(max_w.max(max_h));
+        let origin = read_source(&p, &self.media.availability).clone();
         let source = self.media.source_ref(&p, level);
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
@@ -754,7 +789,7 @@ impl crate::Session {
             photo: id,
             level,
             source,
-            origin: p.source.clone(),
+            origin,
             info: source_info(&p),
             settings,
             request,
@@ -883,7 +918,7 @@ impl crate::Session {
 
     /// The embedded preview of an unedited raw (path, loader), when the app installed a loader.
     fn embedded_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
-        match (&p.source, &self.media.preview_loader) {
+        match (read_source(p, &self.media.availability), &self.media.preview_loader) {
             (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw && crate::import::has_import_look(p) => Some((path.clone(), l.clone())),
             _ => None,
         }
@@ -1110,6 +1145,19 @@ mod thumbnail_hash_tests {
 mod tests {
     use super::*;
 
+    /// The SD original is gone: the render worker reads the verified destination copy instead.
+    #[test]
+    fn an_offline_source_renders_from_its_verified_destination_fallback() {
+        let mut s = crate::Session::new();
+        s.media.file_loader = Some(Arc::new(|path, _| {
+            if path == "content://destination/1" { Ok((Rgb32f::new(8, 8), SourceInfo::default())) } else { Err(format!("{path}: offline")) }
+        }));
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "content://source/1".into() }, "a.jpg", "JPEG", 8, 8, "2026-11-15");
+        p.fallback = Some(Source::File { path: "content://destination/1".into() });
+        let image = s.media.source_ref(&p, SourceLevel::Thumb).load().unwrap();
+        assert_eq!((image.width, image.height), (8, 8));
+    }
+
     #[test]
     fn decoder_info_survives_render_jobs_cache_and_eviction() {
         let tone = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
@@ -1130,6 +1178,7 @@ mod tests {
                 Ok((image, info))
             })),
             fallback: None,
+            alternate: None,
         };
         job.info = SourceInfo::default(); // Header facts cannot override decoder facts.
         job.settings = Arc::new(DevelopSettings::default());

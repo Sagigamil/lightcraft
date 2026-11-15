@@ -1,6 +1,7 @@
 //! The left "My Photos" panel: library sources, albums tree, and date groups.
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
+use lightcraft_catalog::destination::SyncDot;
 use lightcraft_catalog::{Album, AlbumId, FolderNode, KeywordNode};
 use lightcraft_engine::LibrarySource;
 use serde_json::json;
@@ -53,7 +54,18 @@ fn row_named(
     selected: bool,
     indent: f32,
 ) -> egui::Response {
-    row_trailing(app, ui, id, icon, label, spoken, count, selected, indent, 0.0).0
+    row_trailing(app, ui, id, icon, label, spoken, count, selected, indent, 0.0, None).0
+}
+
+/// The destination sync dot beside an album name: grey not started, orange syncing/incomplete,
+/// green verified.
+fn paint_sync_dot(ui: &egui::Ui, at: egui::Pos2, dot: SyncDot) {
+    let color = match dot {
+        SyncDot::Grey => egui::Color32::from_rgb(150, 150, 150),
+        SyncDot::Orange => egui::Color32::from_rgb(230, 145, 35),
+        SyncDot::Green => egui::Color32::from_rgb(52, 170, 85),
+    };
+    ui.painter().circle_filled(at, 3.5, color);
 }
 
 /// [`row_named`] that keeps `trailing` points free left of the count (the name is cut before
@@ -69,6 +81,7 @@ fn row_trailing(
     selected: bool,
     indent: f32,
     trailing: f32,
+    dot: Option<SyncDot>,
 ) -> (egui::Response, Rect) {
     let label = if matches!(id, "all" | "recentlyAdded" | "picks" | "missing" | "recentlyDeleted") { crate::i18n::tr(label) } else { label };
     let t = Tokens::get(ui.ctx());
@@ -104,17 +117,21 @@ fn row_trailing(
     let count_left = count_galley.as_ref().map_or(edge - 18.0, |g| edge - 18.0 - g.size().x);
     let slot_right = if count_galley.is_some() { count_left - 4.0 } else { count_left + 8.0 };
     let slot = Rect::from_min_max(pos2(slot_right - trailing, r.top()), pos2(slot_right, r.bottom()));
-    // the name gives way to the count: cut with an ellipsis, in full on hover
-    let room = count_left - 8.0 - label_left - trailing;
+    // the name gives way to the count and the sync dot: cut with an ellipsis, in full on hover
+    let dot_room = if dot.is_some() { 12.0 } else { 0.0 };
+    let room = count_left - 8.0 - label_left - trailing - dot_room;
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), color).size().x;
     let full_w = measure(label);
     let shown = if full_w <= room { label.to_string() } else { crate::widgets::elide_head(label, room.max(0.0), measure) };
     let label_rect = ui.painter().text(pos2(label_left, r.center().y), Align2::LEFT_CENTER, &shown, font.clone(), color);
     register(ui.ctx(), format!("label:{id}"), label_rect);
+    if let Some(dot) = dot {
+        paint_sync_dot(ui, pos2(label_rect.right() + 7.0, r.center().y), dot);
+    }
     let resp = if shown != label { resp.on_hover_text(label) } else { resp };
     // a row asks for room for its name up to a share of a panel, so one very long name does not
     // make everything scroll: depth does that
-    let mut needed = 42.0 + indent + full_w.min(MAX_NAME_NEED) + 18.0;
+    let mut needed = 42.0 + indent + full_w.min(MAX_NAME_NEED) + 18.0 + dot_room;
     if let Some(galley) = count_galley {
         let rect = Rect::from_min_size(pos2(edge - 18.0 - galley.size().x, r.center().y - galley.size().y / 2.0), galley.size());
         needed += rect.width() + 16.0;
@@ -288,7 +305,11 @@ fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
         job.rev = rev;
         let (n, running, ctx) = (job.n.clone(), job.running.clone(), ui.ctx().clone());
         let work = move || {
-            let missing = if cfg!(target_arch = "wasm32") { 0 } else { paths.iter().filter(|p| !exists(p)).count() };
+            let missing = if cfg!(target_arch = "wasm32") {
+                0
+            } else {
+                paths.iter().filter(|(path, fallback)| !exists(path) && !fallback.as_deref().is_some_and(|f| exists(f))).count()
+            };
             n.store(missing, Relaxed);
             running.store(false, Relaxed);
             ctx.request_repaint();
@@ -694,11 +715,15 @@ fn albums_tree(app: &mut LightcraftApp, ui: &mut egui::Ui, all: &[Album], parent
                 app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some()).or_else(|| app.session.catalog.quick_collection());
             let label = if target == Some(a.id) { format!("{} +", a.name) } else { a.name.clone() };
             let row_id = format!("album:{}", a.id.0);
+            let dot = app.session.destination_dot(a.id);
             // a regular album, selected or under the pointer, shows "+" (Add Photos from Folder…);
             // the row is placed at the cursor, so where it will be is known before it is drawn
             let next = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 29.0));
             let plus = !a.is_smart() && crate::menus::can_import_folder_into_album(app) && (sel || ui.rect_contains_pointer(next));
-            let (mut resp, slot) = row_trailing(app, ui, &row_id, icon, &label, None, Some(n), sel, indent, if plus { 26.0 } else { 0.0 });
+            let (mut resp, slot) = row_trailing(app, ui, &row_id, icon, &label, None, Some(n), sel, indent, if plus { 26.0 } else { 0.0 }, dot);
+            if let Some(status) = app.session.destination_status(a.id) {
+                resp = resp.on_hover_text(format!("{}: {}", a.name, status.label));
+            }
             if plus {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)));
                 let b = icon_button(
@@ -758,6 +783,47 @@ fn import_folder_into(app: &mut LightcraftApp, ctx: &egui::Context, album: u64) 
 fn folder_menu(app: &mut LightcraftApp, resp: &egui::Response, a: &Album) {
     // (a long press counts as a right-click in egui, so on a tablet this opens on a long press)
     resp.context_menu(|ui| {
+        if !a.folder && !a.is_smart() && app.services.pick_folder.is_some() && app.session.destination_status(a.id).is_none() {
+            let picked = if ui.button(crate::i18n::tr("Choose Destination Folder…")).clicked() {
+                app.services.pick_folder.as_mut().and_then(|p| p())
+            } else {
+                None
+            };
+            if let Some(root) = picked {
+                let path = lightcraft_engine::destinations::safe_folder_name(&a.name);
+                if let Err(e) =
+                    app.run("destination.configure", json!({"id": a.id.0, "kind": "localFolder", "root": root, "path": path, "name": a.name}))
+                {
+                    app.toast(ui.ctx(), e);
+                }
+            }
+        }
+        if !a.folder
+            && !a.is_smart()
+            && let Some(status) = app.session.destination_status(a.id)
+        {
+            ui.menu_button(format!("Destination: {}", status.label), |ui| {
+                if ui.button(crate::i18n::tr("Sync Now")).clicked()
+                    && let Err(e) = app.run("destination.sync", json!({"id": a.id.0}))
+                {
+                    app.toast(ui.ctx(), e);
+                }
+                if ui.button(crate::i18n::tr("Check Availability")).clicked()
+                    && let Err(e) = app.run("destination.refresh", json!({"id": a.id.0}))
+                {
+                    app.toast(ui.ctx(), e);
+                }
+                let ready = status.dot == SyncDot::Green;
+                if ui.add_enabled(ready, egui::Button::new(crate::i18n::tr("Release Local Copies…"))).clicked()
+                    && let Err(e) = app.run("destination.release", json!({"id": a.id.0, "deleteAppCopies": true}))
+                {
+                    app.toast(ui.ctx(), e);
+                }
+                if let Some(error) = status.error {
+                    ui.label(error);
+                }
+            });
+        }
         if !a.folder && !a.is_smart() && crate::menus::can_import_folder_into_album(app) {
             let r = ui.button(crate::i18n::tr("Add Photos from Folder…"));
             register(ui.ctx(), format!("context:albumImportFolder:{}", a.id.0), r.rect);

@@ -346,7 +346,7 @@ impl Session {
         let mut sources = Vec::new();
         for id in ids {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
-            match &p.source {
+            match crate::media::read_source(p, &self.media.availability) {
                 Source::File { path } => sources.push((*id, path.clone())),
                 Source::Demo { .. } => return Err(EngineError::Other(format!("{} is a demo photo; Photo Merge needs photo files", p.file_name))),
             }
