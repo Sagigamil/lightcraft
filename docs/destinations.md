@@ -135,9 +135,9 @@ The manifest now requests `android.permission.INTERNET`.
 
 ## Known limits in this build
 
-- Android runs UGREEN settings/connect and `destination.sync` on the UI thread; a large
-  album blocks until it finishes (the engine commands are synchronous so a host can move
-  them to a worker later).
+- UGREEN connect and sync run on worker threads. The detached `DestinationJob` copies and
+  verifies without touching the session; the UI applies the result and persists the fallback
+  ops. A sync already running refuses a second one.
 - Thumbnails/previews are not uploaded; the gallery uses the local render cache
   and destination originals. No server-side RAW thumbnail extraction yet.
 - The Android destination readback path is capped at 512 MiB per stream (the

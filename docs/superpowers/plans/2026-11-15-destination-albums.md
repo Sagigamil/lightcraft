@@ -41,5 +41,5 @@ Physical SD disconnect/reconnect, NAS cellular/OTP and 1k/10k/50k real RAW bench
   the public relay, including a standard user writing to a shared folder.
 - Android: INTERNET permission; Keystore-backed keepalive session; UGREEN Settings dialog;
   `UgreenLinkIo` storage backend; `Sync to UGREEN`; `ugreen://` routing in the file loader,
-  availability probe, merge and export. Remaining: background sync worker, NAS thumbnails,
-  and the tablet/acceptance runs.
+  availability probe, merge and export. UGREEN connect and sync run on worker threads via the
+  detached `DestinationJob`. Remaining: NAS thumbnails and the tablet/acceptance runs.

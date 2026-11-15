@@ -169,14 +169,6 @@ impl UgreenState {
         Ok(folder.to_string())
     }
 
-    pub fn create_folder(&self, path: &str) -> Result<(), String> {
-        let connection = self.connection().ok_or("Connect to UGREENlink first")?;
-        if connection.client.exists(path).map_err(|e| e.to_string())? {
-            return Ok(());
-        }
-        connection.client.mkdir(path, true).map_err(|e| e.to_string())
-    }
-
     /// Read a `ugreen://alias/absolute/path` source (the fallback after the SD card is gone).
     pub fn read_uri(&self, uri: &str) -> Result<Vec<u8>, String> {
         let (alias, path) = parse_uri(uri).ok_or("Malformed ugreen:// source")?;

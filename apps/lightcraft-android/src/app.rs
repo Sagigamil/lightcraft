@@ -36,6 +36,11 @@ enum DestinationPick {
     Add,
 }
 
+struct SyncOutcome {
+    album: u64,
+    result: Result<lightcraft_engine::destinations::DestinationJobResult, String>,
+}
+
 #[derive(Default)]
 struct UgreenUi {
     open: bool,
@@ -55,6 +60,9 @@ struct App {
     bridge: Arc<Bridge>,
     ugreen: super::ugreen::UgreenState,
     ugreen_ui: UgreenUi,
+    connect_rx: Option<Receiver<Result<super::ugreen::Connect, String>>>,
+    sync_rx: Option<Receiver<SyncOutcome>>,
+    sync_album: Option<u64>,
     destination_pick: Option<DestinationPick>,
     /// Albums found by `destination.discover`, offered in a small window.
     destination_albums: Vec<Value>,
@@ -386,6 +394,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 bridge,
                 ugreen,
                 ugreen_ui,
+                connect_rx: None,
+                sync_rx: None,
+                sync_album: None,
                 destination_pick: None,
                 destination_albums: Vec::new(),
                 destination_root: None,
@@ -498,10 +509,35 @@ impl App {
         }
     }
 
-    /// Connect to UGREENlink with the values in the settings window; stores only the session.
+    /// Connect on a worker thread with the values in the settings window; stores only the session.
     fn connect_ugreen(&mut self) {
+        if self.connect_rx.is_some() {
+            return;
+        }
         let otp = (!self.ugreen_ui.otp.trim().is_empty()).then(|| self.ugreen_ui.otp.trim().to_string());
-        match self.ugreen.connect(self.ugreen_ui.alias.trim(), self.ugreen_ui.user.trim(), &self.ugreen_ui.password, otp.as_deref()) {
+        let alias = self.ugreen_ui.alias.trim().to_string();
+        let user = self.ugreen_ui.user.trim().to_string();
+        let password = self.ugreen_ui.password.clone();
+        let state = self.ugreen.clone();
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new().name("ugreen-connect".into()).spawn(move || {
+            let _ = tx.send(state.connect(&alias, &user, &password, otp.as_deref()));
+        });
+        match spawned {
+            Ok(_) => {
+                self.connect_rx = Some(rx);
+                self.ugreen_ui.status = "Connecting…".into();
+                self.ugreen_ui.error = None;
+            }
+            Err(e) => {
+                self.ugreen_ui.error = Some(format!("Could not start the connection: {e}"));
+                self.ugreen_ui.status = "Not connected".into();
+            }
+        }
+    }
+
+    fn finish_connect(&mut self, result: Result<super::ugreen::Connect, String>) {
+        match result {
             Ok(super::ugreen::Connect::Done(connected)) => {
                 self.ugreen_ui.status = format!("Connected as {} (uid {})", connected.alias, connected.uid);
                 self.ugreen_ui.error = None;
@@ -535,6 +571,9 @@ impl App {
 
     /// Create `<selected shared folder>/<album name>` and sync the album through UGREENlink.
     fn sync_album_to_ugreen(&mut self, id: u64) -> Result<(), String> {
+        if self.sync_rx.is_some() {
+            return Err("A destination sync is already running".into());
+        }
         let connection = self.ugreen.connection().ok_or("Connect UGREENlink in the UGREEN settings first")?;
         let folder = self.ugreen_ui.folder.trim().to_string();
         if folder.is_empty() {
@@ -543,10 +582,21 @@ impl App {
         let base = self.ugreen.resolve_folder(&folder)?;
         let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).ok_or("No such album")?;
         let path = format!("{}/{}", base.trim_end_matches('/'), lightcraft_engine::destinations::safe_folder_name(&name));
-        self.ugreen.create_folder(&path)?;
         self.ugreen_ui.folder = base;
         self.inner.run("destination.configure", json!({"id": id, "kind": "ugreenLink", "root": connection.alias, "path": path, "name": name}))?;
-        self.inner.run("destination.sync", json!({"id": id}))?;
+        let job = self.inner.session.destination_job(lightcraft_catalog::AlbumId(id)).map_err(|e| e.to_string())?;
+        let io = self.inner.session.destination_io.clone().ok_or("Destination storage is unavailable")?;
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("ugreen-sync".into())
+            .spawn(move || {
+                let result = job.run(&io);
+                let _ = tx.send(SyncOutcome { album: id, result });
+            })
+            .map_err(|e| e.to_string())?;
+        self.sync_rx = Some(rx);
+        self.sync_album = Some(id);
+        self.ugreen_ui.status = format!("Syncing \"{name}\"…");
         Ok(())
     }
 
@@ -555,6 +605,41 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
+        // Worker results: connect and sync never touch the UI thread while the network runs.
+        let connected = self.connect_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = connected {
+            self.connect_rx = None;
+            self.finish_connect(result);
+        }
+        let synced = self.sync_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(outcome) = synced {
+            self.sync_rx = None;
+            self.sync_album = None;
+            match outcome.result {
+                Ok(result) => match self.inner.session.destination_apply(lightcraft_catalog::AlbumId(outcome.album), result) {
+                    Ok(v) => {
+                        // The apply is outside a command: persist the fallback ops now.
+                        if let Err(e) = self.inner.session.persist() {
+                            self.inner.toast_error(ctx, e.to_string());
+                        } else {
+                            self.inner.toast(
+                                ctx,
+                                format!(
+                                    "Synced the album: {} verified file(s), {} bytes",
+                                    v.get("files").and_then(Value::as_u64).unwrap_or(0),
+                                    v.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => self.inner.toast_error(ctx, e.to_string()),
+                },
+                Err(e) => {
+                    self.inner.session.destination_fail(lightcraft_catalog::AlbumId(outcome.album), e.clone());
+                    self.inner.toast_error(ctx, e);
+                }
+            }
+        }
         // an AI model extraction failure (a background copy) is reported once
         if let Ok(mut slot) = self.model_error.lock()
             && let Some(e) = slot.take()
