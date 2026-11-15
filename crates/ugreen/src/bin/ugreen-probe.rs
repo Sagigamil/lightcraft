@@ -79,8 +79,8 @@ fn run() -> Result<(), Error> {
         (Some(url), _) => url,
         (None, Some(alias)) if looks_like_host(&alias) => alias,
         (None, Some(alias)) => {
-            println!("resolving UGREENlink alias {}", alias);
-            Client::resolve_alias(&alias)?
+            println!("resolving UGREENlink alias {alias} (from LIGHTCRAFT_UGREEN_ALIAS)");
+            Client::resolve_alias(&alias).map_err(alias_error)?
         }
         (None, None) => {
             let value = required("LIGHTCRAFT_UGREEN_ALIAS", "UGREENlink alias or UGOS URL: ")?;
@@ -90,8 +90,8 @@ fn run() -> Result<(), Error> {
                 }
                 value
             } else {
-                println!("resolving UGREENlink alias {}", value);
-                Client::resolve_alias(&value)?
+                println!("resolving UGREENlink alias {value}");
+                Client::resolve_alias(&value).map_err(alias_error)?
             }
         }
     };
@@ -151,6 +151,17 @@ fn run() -> Result<(), Error> {
         })
     );
     Ok(())
+}
+
+/// Attach the likely cause when an old exported value wins over the prompt.
+fn alias_error(error: Error) -> Error {
+    match error {
+        Error::Other(message) if message.contains("UGREENlink ID") => Error::Other(format!(
+            "{message}\n\
+             The alias came from LIGHTCRAFT_UGREEN_ALIAS (or the prompt). An old value in the same PowerShell session takes priority over the prompt; update it with `$env:LIGHTCRAFT_UGREEN_ALIAS = \"<current-id>\"` or remove it with `Remove-Item Env:LIGHTCRAFT_UGREEN_ALIAS` and rerun."
+        )),
+        other => other,
+    }
 }
 
 /// A LAN address typed where the alias is expected (`192.168.1.5:9443`, `nas.local`).
