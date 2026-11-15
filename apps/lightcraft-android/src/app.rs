@@ -915,6 +915,44 @@ impl eframe::App for App {
                 }
             });
         });
+        // Destination progress for the album on screen: the dot is the summary, this is the detail.
+        let status_album = match self.inner.session.source {
+            lightcraft_engine::LibrarySource::Album(id) => Some(id),
+            _ => None,
+        };
+        if let Some(album) = status_album
+            && let Some(status) = self.inner.session.destination_status(album)
+        {
+            let mut retry = false;
+            egui::Panel::top("destination-status").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let color = match status.dot {
+                        lightcraft_catalog::destination::SyncDot::Grey => egui::Color32::from_rgb(150, 150, 150),
+                        lightcraft_catalog::destination::SyncDot::Orange => egui::Color32::from_rgb(230, 145, 35),
+                        lightcraft_catalog::destination::SyncDot::Green => egui::Color32::from_rgb(52, 170, 85),
+                    };
+                    ui.colored_label(color, "*");
+                    ui.label(format!(
+                        "{} - {} verified file(s), {} / {} bytes",
+                        status.label, status.verified_files, status.completed_bytes, status.total_bytes
+                    ));
+                    let progress = if status.total_bytes == 0 { 0.0 } else { status.completed_bytes as f32 / status.total_bytes as f32 };
+                    ui.add(egui::ProgressBar::new(progress).desired_width(140.0).show_percentage());
+                    if status.error.is_some() {
+                        retry = true;
+                    }
+                });
+                if let Some(error) = &status.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                if retry && ui.button("Retry sync").clicked() {
+                    let name = self.inner.session.catalog.album(album).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
+                    if let Err(e) = self.start_sync_job(album.0, &name) {
+                        self.inner.toast_error(&ctx, e);
+                    }
+                }
+            });
+        }
         self.inner.ui(ui);
         if sync_ugreen {
             if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
