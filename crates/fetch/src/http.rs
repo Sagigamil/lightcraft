@@ -256,10 +256,15 @@ impl Stream {
                 Ok(())
             }
             Stream::Tls(conn, sock) => {
-                // buffered by rustls, then sent as TLS records
-                conn.writer().write_all(data).map_err(|e| HttpError::Tls(e.to_string()))?;
-                while conn.wants_write() {
-                    Self::retry(limits, || conn.write_tls(sock))?;
+                // rustls's writer has a bounded buffer: write in chunks and flush each one to the
+                // socket. `write_all` on a whole photo (tens of MB) fails with "failed to write
+                // whole buffer" once that buffer is full.
+                const CHUNK: usize = 16 * 1024;
+                for chunk in data.chunks(CHUNK) {
+                    conn.writer().write_all(chunk).map_err(|e| HttpError::Tls(e.to_string()))?;
+                    while conn.wants_write() {
+                        Self::retry(limits, || conn.write_tls(sock))?;
+                    }
                 }
                 Ok(())
             }
