@@ -9,6 +9,7 @@ use lightcraft_engine::{
 use lightcraft_ui_egui::{LightcraftApp, Services, UiState};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -34,6 +35,24 @@ struct ImportResult {
 enum DestinationPick {
     Sync(u64),
     Add,
+}
+
+/// The parent folder shared by every configured album, used when an older session has no saved
+/// base folder. Returns empty when the albums live under different parents.
+fn common_album_base(records: &[lightcraft_engine::destinations::DestinationRecord]) -> String {
+    let mut base: Option<String> = None;
+    for record in records {
+        let path = record.config.path.trim_end_matches('/');
+        let Some((parent, _)) = path.rsplit_once('/') else { return String::new() };
+        if parent.is_empty() {
+            return String::new();
+        }
+        match &base {
+            Some(existing) if !existing.eq_ignore_ascii_case(parent) => return String::new(),
+            _ => base = Some(parent.to_string()),
+        }
+    }
+    base.unwrap_or_default()
 }
 
 struct SyncOutcome {
@@ -74,6 +93,8 @@ struct App {
     sync_rx: Option<Receiver<SyncOutcome>>,
     sync_album: Option<u64>,
     sync_progress: Option<Arc<SyncProgress>>,
+    /// Albums waiting for the sequential "Sync all" pass.
+    sync_queue: VecDeque<u64>,
     /// Last catalog revision seen by the auto-sync debounce.
     auto_rev: u64,
     /// When the idle debounce expires; `None` means nothing to sync.
@@ -399,8 +420,18 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             }
             let ctx = cc.egui_ctx.clone();
             inner.session.media.availability.run_in_background(Arc::new(move || ctx.request_repaint()));
+            let mut folder = ugreen.folder();
+            if folder.is_empty() {
+                // Upgrade path: older sessions stored no base, but every album already has a
+                // folder under the same NAS parent (e.g. /volume1/LightCraft/<album>).
+                folder = common_album_base(&inner.session.destinations.records);
+                if !folder.is_empty() {
+                    ugreen.set_folder(&folder);
+                }
+            }
             let ugreen_ui = UgreenUi {
                 alias: ugreen.alias().unwrap_or_default(),
+                folder,
                 status: if ugreen.is_connected() { "Connected".into() } else { "Not connected".into() },
                 auto_sync: true,
                 ..Default::default()
@@ -414,6 +445,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 sync_rx: None,
                 sync_album: None,
                 sync_progress: None,
+                sync_queue: VecDeque::new(),
                 auto_rev: 0,
                 auto_at: None,
                 destination_pick: None,
@@ -569,6 +601,7 @@ impl App {
                 {
                     self.ugreen_ui.folder = root.path.clone();
                 }
+                self.ugreen.set_folder(&self.ugreen_ui.folder);
                 if let Err(e) = self.ugreen.save(&self.bridge) {
                     self.ugreen_ui.error = Some(format!("Session was not saved: {e}"));
                 }
@@ -594,10 +627,13 @@ impl App {
             return Err("A destination sync is already running".into());
         }
         let connection = self.ugreen.connection().ok_or("Connect UGREENlink in the UGREEN settings first")?;
-        let folder = self.ugreen_ui.folder.trim().to_string();
+        let mut folder = self.ugreen_ui.folder.trim().to_string();
+        if folder.is_empty() {
+            folder = self.ugreen.folder();
+        }
         let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).ok_or("No such album")?;
-        // After a restart the settings folder field is empty; an already configured album keeps
-        // its absolute NAS path, so syncing/retrying it does not require re-entering the root.
+        // One shared base folder for every album; the album name is the subfolder. Without a base
+        // (older binding) keep the album's stored absolute path.
         let path = if folder.is_empty() {
             self.inner
                 .session
@@ -608,6 +644,10 @@ impl App {
         } else {
             let base = self.ugreen.resolve_folder(&folder)?;
             self.ugreen_ui.folder = base.clone();
+            self.ugreen.set_folder(&base);
+            if self.ugreen.is_connected() {
+                let _ = self.ugreen.save(&self.bridge);
+            }
             format!("{}/{}", base.trim_end_matches('/'), lightcraft_engine::destinations::safe_folder_name(&name))
         };
         self.inner.run("destination.configure", json!({"id": id, "kind": "ugreenLink", "root": connection.alias, "path": path, "name": name}))?;
@@ -650,11 +690,37 @@ impl App {
         Ok(())
     }
 
+    /// Start the next album in the "Sync all" queue; failures are reported and skipped.
+    fn start_next_queued_sync(&mut self, ctx: &egui::Context) {
+        while self.sync_rx.is_none() {
+            let Some(id) = self.sync_queue.pop_front() else { break };
+            let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
+            if let Err(e) = self.sync_album_to_ugreen(id) {
+                self.inner.toast_error(ctx, format!("{name}: {e}"));
+            } else {
+                return;
+            }
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if self.last_poll.elapsed() < Duration::from_millis(100) {
             return;
         }
         self.last_poll = Instant::now();
+        #[cfg(debug_assertions)]
+        if let Some(library) = self.inner.session.library.as_ref() {
+            let trigger = library.dir.join("sync-all-now");
+            if trigger.exists() {
+                let _ = std::fs::remove_file(&trigger);
+                let mut albums: Vec<(usize, u64)> =
+                    self.inner.session.catalog.albums().filter(|a| !a.folder && !a.photos.is_empty()).map(|a| (a.photos.len(), a.id.0)).collect();
+                albums.sort_unstable();
+                self.sync_queue.clear();
+                self.sync_queue.extend(albums.into_iter().map(|(_, id)| id));
+                self.start_next_queued_sync(ctx);
+            }
+        }
         // Worker results: connect and sync never touch the UI thread while the network runs.
         let connected = self.connect_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = connected {
@@ -692,6 +758,7 @@ impl App {
                     self.inner.toast_error(ctx, e);
                 }
             }
+            self.start_next_queued_sync(ctx);
         }
         // Automatic sync: coalesce edits/imports for a few seconds, then sync one stale album.
         // Offline/error/conflict albums are left for the user, not retried in a loop.
@@ -897,6 +964,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut sync_ugreen = false;
+        let mut sync_all_ugreen = false;
         egui::Panel::top("android-storage").show(ui, |ui| {
             // NativeActivity may composite the status bar over the surface even
             // when decor fitting is enabled. Reserve its typical inset here so
@@ -927,6 +995,11 @@ impl eframe::App for App {
                 lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSettings", settings_button.rect);
                 if settings_button.clicked() {
                     self.ugreen_ui.open = true;
+                }
+                let all_button = ui.button("Sync All to UGREEN");
+                lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSyncAll", all_button.rect);
+                if all_button.clicked() {
+                    sync_all_ugreen = true;
                 }
                 if ui.button("Add Album from Destination").clicked() {
                     self.destination_pick = Some(DestinationPick::Add);
@@ -1021,6 +1094,19 @@ impl eframe::App for App {
                 self.inner.toast_error(&ctx, "Open an album first");
             }
         }
+        if sync_all_ugreen {
+            if !self.ugreen.is_connected() {
+                self.inner.toast_error(&ctx, "Connect UGREENlink in the UGREEN settings first");
+            } else {
+                let mut albums: Vec<(usize, u64)> =
+                    self.inner.session.catalog.albums().filter(|a| !a.folder && !a.photos.is_empty()).map(|a| (a.photos.len(), a.id.0)).collect();
+                // Small albums first, so a big album does not hold up the whole pass.
+                albums.sort_unstable();
+                self.sync_queue.clear();
+                self.sync_queue.extend(albums.into_iter().map(|(_, id)| id));
+                self.start_next_queued_sync(&ctx);
+            }
+        }
         // UGREENlink settings: only the keepalive session is saved, never the password.
         if self.ugreen_ui.open {
             let mut open = true;
@@ -1089,6 +1175,10 @@ impl eframe::App for App {
             }
             if let Some(path) = chosen {
                 self.ugreen_ui.folder = path;
+                self.ugreen.set_folder(&self.ugreen_ui.folder);
+                if self.ugreen.is_connected() {
+                    let _ = self.ugreen.save(&self.bridge);
+                }
             }
             if disconnect {
                 if let Err(e) = self.ugreen.disconnect(&self.bridge) {

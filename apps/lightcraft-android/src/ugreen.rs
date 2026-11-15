@@ -28,6 +28,8 @@ pub struct Connection {
 #[derive(Clone, Default)]
 pub struct UgreenState {
     inner: Arc<Mutex<Option<Connection>>>,
+    /// Shared base folder on the NAS; every album gets its own folder below it.
+    folder: Arc<Mutex<String>>,
 }
 
 pub struct Connected {
@@ -47,6 +49,8 @@ struct SavedSession {
     alias: String,
     base: String,
     root_type: u32,
+    #[serde(default)]
+    folder: String,
     session: Session,
 }
 
@@ -65,6 +69,17 @@ impl UgreenState {
 
     pub fn root_type(&self) -> u32 {
         self.connection().map_or(3, |c| c.root_type)
+    }
+
+    /// The shared base folder (every album is a subfolder of it).
+    pub fn folder(&self) -> String {
+        self.folder.lock().map(|f| f.clone()).unwrap_or_default()
+    }
+
+    pub fn set_folder(&self, folder: &str) {
+        if let Ok(mut slot) = self.folder.lock() {
+            *slot = folder.trim().to_string();
+        }
     }
 
     pub fn set_root_type(&self, kind: u32) {
@@ -116,7 +131,7 @@ impl UgreenState {
     pub fn save(&self, bridge: &Bridge) -> Result<(), String> {
         let Some(connection) = self.connection() else { return Ok(()) };
         let Some(session) = connection.client.session().cloned() else { return Ok(()) };
-        let saved = SavedSession { alias: connection.alias, base: connection.base, root_type: connection.root_type, session };
+        let saved = SavedSession { alias: connection.alias, base: connection.base, root_type: connection.root_type, folder: self.folder(), session };
         let value = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
         bridge.call(json!({"op":"secureSet", "key":SESSION_KEY, "value":value})).map(|_| ())
     }
@@ -130,6 +145,7 @@ impl UgreenState {
         if let Ok(mut slot) = self.inner.lock() {
             *slot = Some(Connection { alias: saved.alias, base: saved.base, root_type: saved.root_type, client: Arc::new(client) });
         }
+        self.set_folder(&saved.folder);
         Ok(true)
     }
 
@@ -137,6 +153,7 @@ impl UgreenState {
         if let Ok(mut slot) = self.inner.lock() {
             *slot = None;
         }
+        self.set_folder("");
         bridge.call(json!({"op":"secureDelete", "key":SESSION_KEY})).map(|_| ())
     }
 
