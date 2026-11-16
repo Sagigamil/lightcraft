@@ -80,6 +80,13 @@ struct SyncProgress {
     stage: AtomicU64,
 }
 
+struct SyncJob {
+    album: u64,
+    name: String,
+    rx: Receiver<SyncOutcome>,
+    progress: Arc<SyncProgress>,
+}
+
 #[derive(Default)]
 struct NotifySample {
     bytes: u64,
@@ -96,6 +103,10 @@ struct UgreenUi {
     otp: String,
     token_id: Option<String>,
     folder: String,
+    /// Total upload workers shared by all running albums.
+    workers: usize,
+    /// How many albums may sync concurrently.
+    albums_at_once: usize,
     roots: Vec<lightcraft_ugreen::Entry>,
     status: String,
     error: Option<String>,
@@ -108,9 +119,8 @@ struct App {
     ugreen: super::ugreen::UgreenState,
     ugreen_ui: UgreenUi,
     connect_rx: Option<Receiver<Result<super::ugreen::Connect, String>>>,
-    sync_rx: Option<Receiver<SyncOutcome>>,
-    sync_album: Option<u64>,
-    sync_progress: Option<Arc<SyncProgress>>,
+    /// Album jobs running concurrently; the engine's shared upload gate caps their total workers.
+    sync_jobs: Vec<SyncJob>,
     /// Albums waiting for the sequential "Sync all" pass.
     sync_queue: VecDeque<u64>,
     /// Upload-rate sample: bytes at `speed_at`, smoothed bytes/second.
@@ -454,6 +464,8 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             let ugreen_ui = UgreenUi {
                 alias: ugreen.alias().unwrap_or_default(),
                 folder,
+                workers: ugreen.workers(),
+                albums_at_once: ugreen.albums_at_once(),
                 status: if ugreen.is_connected() { "Connected".into() } else { "Not connected".into() },
                 auto_sync: true,
                 ..Default::default()
@@ -464,9 +476,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 ugreen,
                 ugreen_ui,
                 connect_rx: None,
-                sync_rx: None,
-                sync_album: None,
-                sync_progress: None,
+                sync_jobs: Vec::new(),
                 sync_queue: VecDeque::new(),
                 speed_bytes: 0,
                 speed_at: Instant::now(),
@@ -627,6 +637,8 @@ impl App {
                     self.ugreen_ui.folder = root.path.clone();
                 }
                 self.ugreen.set_folder(&self.ugreen_ui.folder);
+                self.ugreen.set_workers(self.ugreen_ui.workers);
+                self.ugreen.set_albums_at_once(self.ugreen_ui.albums_at_once);
                 if let Err(e) = self.ugreen.save(&self.bridge) {
                     self.ugreen_ui.error = Some(format!("Session was not saved: {e}"));
                 }
@@ -648,8 +660,12 @@ impl App {
 
     /// Create `<selected shared folder>/<album name>` and sync the album through UGREENlink.
     fn sync_album_to_ugreen(&mut self, id: u64) -> Result<(), String> {
-        if self.sync_rx.is_some() {
-            // One worker at a time, but a manual sync should not be lost: run it next.
+        let capacity = usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1);
+        if self.sync_jobs.iter().any(|job| job.album == id) || self.sync_queue.contains(&id) {
+            return Ok(());
+        }
+        if self.sync_jobs.len() >= capacity || lightcraft_engine::destinations::sync_paused() {
+            // No free album slot (or paused): queue it instead of losing the request.
             if !self.sync_queue.contains(&id) {
                 self.sync_queue.push_back(id);
                 let name =
@@ -695,9 +711,6 @@ impl App {
     /// Start the detached job for an already configured destination. Used by the manual button
     /// and by the automatic debounce.
     fn start_sync_job(&mut self, id: u64, name: &str) -> Result<(), String> {
-        if self.sync_rx.is_some() {
-            return Err("A destination sync is already running".into());
-        }
         let job = match self.inner.session.destination_job(lightcraft_catalog::AlbumId(id)) {
             Ok(job) => job,
             Err(e) => {
@@ -705,10 +718,6 @@ impl App {
             }
         };
         let io = self.inner.session.destination_io.clone().ok_or("Destination storage is unavailable")?;
-        lightcraft_ugreen::reset_upload_bytes();
-        self.speed_bytes = 0;
-        self.speed_at = Instant::now();
-        self.speed = 0.0;
         // Keep the process alive while the screen is locked or the app is backgrounded. The
         // service only provides lifetime/locks and the notification; the Rust worker does the work.
         let total: u64 = job.photos.iter().map(|p| p.file_size).sum();
@@ -762,22 +771,27 @@ impl App {
                 let _ = self.bridge.call(json!({"op":"syncServiceStop"}));
                 e.to_string()
             })?;
-        self.sync_rx = Some(rx);
-        self.sync_album = Some(id);
-        self.sync_progress = Some(progress);
-        self.ugreen_ui.status = format!("Syncing \"{name}\"…");
+        self.sync_jobs.push(SyncJob { album: id, name: name.to_string(), rx, progress });
+        if self.sync_jobs.len() == 1 {
+            self.speed_bytes = lightcraft_ugreen::upload_bytes();
+            self.speed_at = Instant::now();
+            self.speed = 0.0;
+        }
+        self.ugreen_ui.status = format!("Syncing {} album(s)", self.sync_jobs.len());
         Ok(())
     }
 
-    /// Start the next album in the "Sync all" queue; failures are reported and skipped.
-    fn start_next_queued_sync(&mut self, ctx: &egui::Context) {
-        while self.sync_rx.is_none() {
+    /// Start queued albums while there is a free album slot and the sync is not paused.
+    fn start_pending_jobs(&mut self, ctx: &egui::Context) {
+        if lightcraft_engine::destinations::sync_paused() {
+            return;
+        }
+        let capacity = usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1);
+        while self.sync_jobs.len() < capacity {
             let Some(id) = self.sync_queue.pop_front() else { break };
             let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
             if let Err(e) = self.sync_album_to_ugreen(id) {
                 self.inner.toast_error(ctx, format!("{name}: {e}"));
-            } else {
-                return;
             }
         }
     }
@@ -797,7 +811,7 @@ impl App {
                     let _ = std::fs::write(&log, format!("mkdir: {e}\n"));
                     return;
                 }
-                let files: Vec<Vec<u8>> = (0..4)
+                let files: Vec<Vec<u8>> = (0..16)
                     .map(|i| {
                         let mut data = vec![0u8; 2 << 20];
                         for (j, byte) in data.iter_mut().enumerate() {
@@ -807,7 +821,7 @@ impl App {
                     })
                     .collect();
                 let mut report = String::new();
-                for (workers, slice) in [(1usize, 1 << 20), (1, 2 << 20), (4, 1 << 20), (4, 2 << 20)] {
+                for (workers, slice) in [(4usize, 1 << 20), (8, 1 << 20), (16, 1 << 20)] {
                     let names: Vec<String> = (0..files.len()).map(|i| format!("{base}/bench-{workers}w-{}k-{i}.bin", slice >> 10)).collect();
                     let started = Instant::now();
                     let mut error = None;
@@ -865,16 +879,20 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
-        if self.sync_rx.is_some() {
-            let now = Instant::now();
-            let elapsed = now.duration_since(self.speed_at).as_secs_f64();
-            if elapsed >= 1.0 {
-                let total = lightcraft_ugreen::upload_bytes();
-                let delta = total.saturating_sub(self.speed_bytes);
-                let instant = delta as f64 / elapsed;
-                self.speed = if self.speed <= 0.0 { instant } else { self.speed * 0.4 + instant * 0.6 };
-                self.speed_bytes = total;
-                self.speed_at = now;
+        if !self.sync_jobs.is_empty() {
+            if lightcraft_engine::destinations::sync_paused() {
+                self.speed = 0.0;
+            } else {
+                let now = Instant::now();
+                let elapsed = now.duration_since(self.speed_at).as_secs_f64();
+                if elapsed >= 1.0 {
+                    let total = lightcraft_ugreen::upload_bytes();
+                    let delta = total.saturating_sub(self.speed_bytes);
+                    let instant = delta as f64 / elapsed;
+                    self.speed = if self.speed <= 0.0 { instant } else { self.speed * 0.4 + instant * 0.6 };
+                    self.speed_bytes = total;
+                    self.speed_at = now;
+                }
             }
         } else {
             self.speed = 0.0;
@@ -890,7 +908,7 @@ impl App {
                 albums.sort_unstable();
                 self.sync_queue.clear();
                 self.sync_queue.extend(albums.into_iter().map(|(_, id)| id));
-                self.start_next_queued_sync(ctx);
+                self.start_pending_jobs(ctx);
             }
             let one = dir.join("sync-album-now");
             if one.exists() {
@@ -938,24 +956,23 @@ impl App {
             self.connect_rx = None;
             self.finish_connect(result);
         }
-        let synced = match self.sync_rx.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(outcome)) => Some(outcome),
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.sync_rx = None;
-                self.sync_album = None;
-                self.sync_progress = None;
-                let _ = self.bridge.call(json!({"op":"syncServiceStop"}));
-                self.inner.toast_error(ctx, "The sync worker stopped unexpectedly; retry the sync");
-                self.start_next_queued_sync(ctx);
-                None
+        let mut finished = Vec::new();
+        let mut index = 0;
+        while index < self.sync_jobs.len() {
+            match self.sync_jobs[index].rx.try_recv() {
+                Ok(outcome) => {
+                    let job = self.sync_jobs.remove(index);
+                    finished.push((job, outcome));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let job = self.sync_jobs.remove(index);
+                    let _ = self.bridge.call(json!({"op":"syncServiceStop"}));
+                    self.inner.toast_error(ctx, format!("{}: the sync worker stopped unexpectedly; retry the sync", job.name));
+                }
+                Err(TryRecvError::Empty) => index += 1,
             }
-            _ => None,
-        };
-        if let Some(outcome) = synced {
-            self.sync_rx = None;
-            self.sync_album = None;
-            self.sync_progress = None;
-            let _ = self.bridge.call(json!({"op":"syncServiceStop"}));
+        }
+        for (job, outcome) in finished {
             match outcome.result {
                 Ok(result) => match self.inner.session.destination_apply(lightcraft_catalog::AlbumId(outcome.album), result) {
                     Ok(v) => {
@@ -966,7 +983,8 @@ impl App {
                             self.inner.toast(
                                 ctx,
                                 format!(
-                                    "Synced the album: {} verified file(s), {} bytes",
+                                    "Synced \"{}\": {} verified file(s), {} bytes",
+                                    job.name,
                                     v.get("files").and_then(Value::as_u64).unwrap_or(0),
                                     v.get("bytes").and_then(Value::as_u64).unwrap_or(0)
                                 ),
@@ -979,15 +997,16 @@ impl App {
                 },
                 Err(e) => {
                     self.inner.session.destination_fail(lightcraft_catalog::AlbumId(outcome.album), e.clone());
-                    self.inner.toast_error(ctx, e);
+                    self.inner.toast_error(ctx, format!("{}: {e}", job.name));
                 }
             }
-            self.start_next_queued_sync(ctx);
         }
+        self.start_pending_jobs(ctx);
         // Automatic sync: coalesce edits/imports for a few seconds, then sync one stale album.
         // Offline/error/conflict albums are left for the user, not retried in a loop.
         if self.ugreen_ui.auto_sync
-            && self.sync_rx.is_none()
+            && self.sync_jobs.len() < usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1)
+            && !lightcraft_engine::destinations::sync_paused()
             && self.connect_rx.is_none()
             && self.ugreen.is_connected()
             && self.inner.session.interaction.is_none()
@@ -1016,8 +1035,7 @@ impl App {
                     }
                 }
                 if let Some(album) = candidate {
-                    let name = self.inner.session.catalog.album(album).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
-                    if self.start_sync_job(album.0, &name).is_ok() {
+                    if self.sync_album_to_ugreen(album.0).is_ok() {
                         self.auto_at = Some(now + Duration::from_secs(5));
                     }
                 }
@@ -1260,21 +1278,21 @@ impl eframe::App for App {
         if let Some(album) = status_album
             && let Some(status) = self.inner.session.destination_status(album)
         {
-            let live = self.sync_album == Some(album.0);
-            let (label, files, completed, total) = if live {
-                self.sync_progress.as_ref().map_or_else(
-                    || ("Syncing".to_string(), status.verified_files, status.completed_bytes, status.total_bytes),
-                    |p| {
-                        (
-                            "Syncing".to_string(),
-                            usize::try_from(p.files.load(Ordering::Relaxed)).unwrap_or(usize::MAX),
-                            p.completed.load(Ordering::Relaxed),
-                            p.total.load(Ordering::Relaxed),
-                        )
-                    },
+            let job = self.sync_jobs.iter().find(|job| job.album == album.0);
+            let live = job.is_some();
+            let (files, completed, total) = job.map_or((status.verified_files, status.completed_bytes, status.total_bytes), |job| {
+                (
+                    usize::try_from(job.progress.files.load(Ordering::Relaxed)).unwrap_or(usize::MAX),
+                    job.progress.completed.load(Ordering::Relaxed),
+                    job.progress.total.load(Ordering::Relaxed),
                 )
+            });
+            let label = if live && lightcraft_engine::destinations::sync_paused() {
+                "Paused".to_string()
+            } else if live {
+                "Syncing".to_string()
             } else {
-                (status.label.clone(), status.verified_files, status.completed_bytes, status.total_bytes)
+                status.label.clone()
             };
             let mut retry = false;
             egui::Panel::top("destination-status").show(ui, |ui| {
@@ -1301,13 +1319,43 @@ impl eframe::App for App {
                 if retry {
                     let retry_button = ui.button("Retry sync");
                     lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenRetry", retry_button.rect);
-                    if retry_button.clicked() {
-                        let name = self.inner.session.catalog.album(album).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
-                        if let Err(e) = self.start_sync_job(album.0, &name) {
-                            self.inner.toast_error(&ctx, e);
-                        }
+                    if retry_button.clicked()
+                        && let Err(e) = self.sync_album_to_ugreen(album.0)
+                    {
+                        self.inner.toast_error(&ctx, e);
                     }
                 }
+            });
+        }
+        if !self.sync_jobs.is_empty() {
+            let paused = lightcraft_engine::destinations::sync_paused();
+            let active = self.sync_jobs.len();
+            let completed: u64 = self.sync_jobs.iter().map(|job| job.progress.completed.load(Ordering::Relaxed)).sum();
+            let total: u64 = self.sync_jobs.iter().map(|job| job.progress.total.load(Ordering::Relaxed)).sum();
+            egui::Panel::top("sync-summary").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{active} album(s) · {completed} / {total} bytes · ↑ {}{}",
+                        speed_text(self.speed),
+                        if paused { " · paused after the current photo" } else { "" }
+                    ));
+                    let pause_button = ui.button(if paused { "Resume sync" } else { "Pause sync" });
+                    lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenPause", pause_button.rect);
+                    if pause_button.clicked() {
+                        lightcraft_engine::destinations::set_sync_paused(!paused);
+                        let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": !paused}));
+                        let _ = self.bridge.call(json!({
+                            "op": "syncServiceUpdate",
+                            "title": if paused { "Syncing" } else { "Sync paused" },
+                            "completed": completed,
+                            "total": total,
+                            "speed": 0
+                        }));
+                        if paused {
+                            self.start_pending_jobs(&ctx);
+                        }
+                    }
+                });
             });
         }
         self.inner.ui(ui);
@@ -1315,8 +1363,18 @@ impl eframe::App for App {
             if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
                 match self.sync_album_to_ugreen(id.0) {
                     Ok(()) => {
+                        let active = self.sync_jobs.iter().any(|job| job.album == id.0);
                         let queued = self.sync_queue.contains(&id.0);
-                        self.inner.toast(&ctx, if queued { "Sync queued" } else { "Sync started" });
+                        self.inner.toast(
+                            &ctx,
+                            if active {
+                                "Already syncing"
+                            } else if queued {
+                                "Sync queued"
+                            } else {
+                                "Sync started"
+                            },
+                        );
                     }
                     Err(e) => self.inner.toast_error(&ctx, e),
                 }
@@ -1344,7 +1402,7 @@ impl eframe::App for App {
                 albums.sort_unstable();
                 self.sync_queue.clear();
                 self.sync_queue.extend(albums.into_iter().map(|(_, id)| id));
-                self.start_next_queued_sync(&ctx);
+                self.start_pending_jobs(&ctx);
             }
         }
         // UGREENlink settings: only the keepalive session is saved, never the password.
@@ -1389,6 +1447,32 @@ impl eframe::App for App {
                 ui.separator();
                 ui.label("Shared destination folder (an album folder is created below it):");
                 ui.text_edit_singleline(&mut self.ugreen_ui.folder);
+                ui.label("Shared upload workers (all albums):");
+                let mut workers = self.ugreen_ui.workers as u32;
+                if ui.add(egui::Slider::new(&mut workers, 1..=16).text("workers")).changed() {
+                    self.ugreen_ui.workers = workers as usize;
+                    self.ugreen.set_workers(workers as usize);
+                    if self.ugreen.is_connected() {
+                        let _ = self.ugreen.save(&self.bridge);
+                    }
+                }
+                let mut albums_at_once = self.ugreen_ui.albums_at_once as u32;
+                if ui.add(egui::Slider::new(&mut albums_at_once, 1..=4).text("albums at once")).changed() {
+                    self.ugreen_ui.albums_at_once = albums_at_once as usize;
+                    self.ugreen.set_albums_at_once(albums_at_once as usize);
+                    if self.ugreen.is_connected() {
+                        let _ = self.ugreen.save(&self.bridge);
+                    }
+                    self.start_pending_jobs(ui.ctx());
+                }
+                let paused = lightcraft_engine::destinations::sync_paused();
+                if ui.button(if paused { "Resume sync" } else { "Pause sync" }).clicked() {
+                    lightcraft_engine::destinations::set_sync_paused(!paused);
+                    let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": !paused}));
+                    if paused {
+                        self.start_pending_jobs(ui.ctx());
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label("Root type:");
                     ui.selectable_value(&mut root_kind, 3, "Shared");

@@ -24,6 +24,44 @@ public final class SyncService extends Service {
     static final String CHANNEL = "lightcraft-sync";
     static final int NOTIFICATION_ID = 0x5101;
     private static final long MAX_LOCK_MS = 6L * 60L * 60L * 1000L;
+    private static final java.util.concurrent.atomic.AtomicInteger ACTIVE = new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile SyncService INSTANCE;
+    private static final java.util.concurrent.atomic.AtomicBoolean PAUSED = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** Start (or keep) the service for one album job; multiple jobs share one service/locks. */
+    static synchronized void start(Context context, String title, long total) {
+        ACTIVE.incrementAndGet();
+        Intent intent = new Intent(context, SyncService.class)
+            .putExtra("title", title)
+            .putExtra("total", total);
+        try {
+            context.startForegroundService(intent);
+        } catch (RuntimeException e) {
+            ACTIVE.decrementAndGet();
+            throw e;
+        }
+    }
+
+    /** Finish one album job; the locks/service go away with the last one. */
+    static synchronized void finish(Context context) {
+        int left = ACTIVE.decrementAndGet();
+        if (left <= 0) {
+            ACTIVE.set(0);
+            context.stopService(new Intent(context, SyncService.class));
+        }
+    }
+
+    /**
+     * Release the wake/Wi-Fi locks while paused (the foreground service keeps the process alive),
+     * and reacquire them on resume.
+     */
+    static void setPaused(boolean paused) {
+        PAUSED.set(paused);
+        SyncService service = INSTANCE;
+        if (service == null) return;
+        if (paused) service.releaseLocks();
+        else service.acquireLocks();
+    }
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -34,18 +72,33 @@ public final class SyncService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
-        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
-        if (power != null) {
-            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LightCraft:Sync");
-            wakeLock.setReferenceCounted(false);
-            wakeLock.acquire(MAX_LOCK_MS);
+        INSTANCE = this;
+        acquireLocks();
+    }
+
+    private void acquireLocks() {
+        if (PAUSED.get()) return;
+        if (wakeLock == null) {
+            PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+            if (power != null) {
+                wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LightCraft:Sync");
+                wakeLock.setReferenceCounted(false);
+            }
         }
-        WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-        if (wifi != null) {
-            wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LightCraft:Sync");
-            wifiLock.setReferenceCounted(false);
-            wifiLock.acquire();
+        if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(MAX_LOCK_MS);
+        if (wifiLock == null) {
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifi != null) {
+                wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LightCraft:Sync");
+                wifiLock.setReferenceCounted(false);
+            }
         }
+        if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+    }
+
+    private void releaseLocks() {
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -55,6 +108,8 @@ public final class SyncService extends Service {
             total = intent.getLongExtra("total", 0);
         }
         startForegroundCompat(build(this, title, completed, total, speed));
+        if (PAUSED.get()) releaseLocks();
+        else acquireLocks();
         return START_NOT_STICKY;
     }
 
@@ -86,7 +141,7 @@ public final class SyncService extends Service {
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(context, CHANNEL) : new Notification.Builder(context);
         builder.setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle(title)
-            .setContentText(bytes(completed) + " / " + bytes(total) + " · " + rate(speed))
+            .setContentText(bytes(completed) + " / " + bytes(total) + " · " + rate(speed) + albums())
             .setContentIntent(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -100,6 +155,11 @@ public final class SyncService extends Service {
         }
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         return builder.build();
+    }
+
+    private static String albums() {
+        int active = ACTIVE.get();
+        return active > 1 ? " · " + active + " albums" : "";
     }
 
     private static String bytes(long value) {
@@ -116,8 +176,8 @@ public final class SyncService extends Service {
     }
 
     @Override public void onDestroy() {
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        releaseLocks();
+        INSTANCE = null;
         super.onDestroy();
     }
 

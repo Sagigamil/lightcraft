@@ -30,6 +30,10 @@ pub struct UgreenState {
     inner: Arc<Mutex<Option<Connection>>>,
     /// Shared base folder on the NAS; every album gets its own folder below it.
     folder: Arc<Mutex<String>>,
+    /// Total photo uploads shared across all albums (0 = default 4).
+    workers: Arc<Mutex<usize>>,
+    /// How many albums may run at once (0 = default 2).
+    albums_at_once: Arc<Mutex<usize>>,
 }
 
 pub struct Connected {
@@ -51,6 +55,10 @@ struct SavedSession {
     root_type: u32,
     #[serde(default)]
     folder: String,
+    #[serde(default)]
+    workers: usize,
+    #[serde(default)]
+    albums_at_once: usize,
     session: Session,
 }
 
@@ -79,6 +87,27 @@ impl UgreenState {
     pub fn set_folder(&self, folder: &str) {
         if let Ok(mut slot) = self.folder.lock() {
             *slot = folder.trim().to_string();
+        }
+    }
+
+    pub fn workers(&self) -> usize {
+        self.workers.lock().map(|n| if *n == 0 { 4 } else { *n }).unwrap_or(4)
+    }
+
+    pub fn set_workers(&self, workers: usize) {
+        if let Ok(mut slot) = self.workers.lock() {
+            *slot = workers.clamp(1, 32);
+        }
+        lightcraft_engine::destinations::set_upload_workers(self.workers());
+    }
+
+    pub fn albums_at_once(&self) -> usize {
+        self.albums_at_once.lock().map(|n| if *n == 0 { 2 } else { *n }).unwrap_or(2)
+    }
+
+    pub fn set_albums_at_once(&self, albums: usize) {
+        if let Ok(mut slot) = self.albums_at_once.lock() {
+            *slot = albums.clamp(1, 4);
         }
     }
 
@@ -131,7 +160,15 @@ impl UgreenState {
     pub fn save(&self, bridge: &Bridge) -> Result<(), String> {
         let Some(connection) = self.connection() else { return Ok(()) };
         let Some(session) = connection.client.session().cloned() else { return Ok(()) };
-        let saved = SavedSession { alias: connection.alias, base: connection.base, root_type: connection.root_type, folder: self.folder(), session };
+        let saved = SavedSession {
+            alias: connection.alias,
+            base: connection.base,
+            root_type: connection.root_type,
+            folder: self.folder(),
+            workers: self.workers(),
+            albums_at_once: self.albums_at_once(),
+            session,
+        };
         let value = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
         bridge.call(json!({"op":"secureSet", "key":SESSION_KEY, "value":value})).map(|_| ())
     }
@@ -146,6 +183,8 @@ impl UgreenState {
             *slot = Some(Connection { alias: saved.alias, base: saved.base, root_type: saved.root_type, client: Arc::new(client) });
         }
         self.set_folder(&saved.folder);
+        self.set_workers(if saved.workers == 0 { 4 } else { saved.workers });
+        self.set_albums_at_once(if saved.albums_at_once == 0 { 2 } else { saved.albums_at_once });
         Ok(true)
     }
 

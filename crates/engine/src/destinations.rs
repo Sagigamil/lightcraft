@@ -14,7 +14,64 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Shared upload gate: at most `limit` photos are processed at once across every album job, and a
+/// global pause stops workers from starting the next photo (an in-flight photo finishes).
+struct UploadGate {
+    limit: usize,
+    in_use: usize,
+    paused: bool,
+}
+
+static UPLOAD_GATE: Mutex<UploadGate> = Mutex::new(UploadGate { limit: 4, in_use: 0, paused: false });
+static UPLOAD_CV: Condvar = Condvar::new();
+
+fn upload_gate() -> std::sync::MutexGuard<'static, UploadGate> {
+    UPLOAD_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Set the total number of concurrent photo uploads shared by all albums (1..=32).
+pub fn set_upload_workers(workers: usize) {
+    upload_gate().limit = workers.clamp(1, 32);
+    UPLOAD_CV.notify_all();
+}
+
+pub fn upload_workers() -> usize {
+    upload_gate().limit
+}
+
+/// Pause or resume starting new photos across every running album.
+pub fn set_sync_paused(paused: bool) {
+    upload_gate().paused = paused;
+    UPLOAD_CV.notify_all();
+}
+
+pub fn sync_paused() -> bool {
+    upload_gate().paused
+}
+
+struct UploadPermit;
+
+fn acquire_upload_permit() -> UploadPermit {
+    let mut gate = upload_gate();
+    loop {
+        if !gate.paused && gate.in_use < gate.limit {
+            gate.in_use += 1;
+            return UploadPermit;
+        }
+        gate = UPLOAD_CV.wait(gate).unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        let mut gate = upload_gate();
+        gate.in_use = gate.in_use.saturating_sub(1);
+        drop(gate);
+        UPLOAD_CV.notify_one();
+    }
+}
 
 use lightcraft_catalog::destination::{self, DestinationKind, DestinationStorage, EditDocument, Ledger, Manifest, PortablePhoto, SyncDot};
 use lightcraft_catalog::{AlbumId, Op, Photo, PhotoId, Source};
@@ -365,12 +422,12 @@ impl DestinationJob {
             if head.is_some() { manifest.revision.checked_add(1).ok_or_else(|| "Album revision limit reached".to_string())? } else { 1 };
         manifest.photos.clear();
 
-        // Upload different photos concurrently: the relay is per-connection limited, and each
-        // photo has its own upload UUID on the NAS, so files are independent. Slices within one
-        // photo stay ordered. Four workers measured ~2.6x the sequential throughput on the tablet.
-        const UPLOAD_WORKERS: usize = 4;
+        // Upload different photos concurrently. The shared gate caps the total across all albums,
+        // and its pause flag stops workers before they start the next photo.
         let queue: Vec<usize> = self.photos.iter().enumerate().filter(|(_, p)| p.in_library()).map(|(i, _)| i).collect();
-        let worker_count = queue.len().min(UPLOAD_WORKERS).max(1);
+        // Spawn enough threads for the largest setting; the shared gate decides how many actually
+        // run, so changing the worker count takes effect on running jobs too.
+        let worker_count = queue.len().min(16).max(1);
         let next = AtomicUsize::new(0);
         let completed = AtomicU64::new(0);
         let files_done = AtomicU64::new(0);
@@ -391,6 +448,10 @@ impl DestinationJob {
                         }
                     };
                     loop {
+                        if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                            break;
+                        }
+                        let _permit = acquire_upload_permit();
                         if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
                             break;
                         }

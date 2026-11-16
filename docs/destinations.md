@@ -165,9 +165,18 @@ The manifest now requests `android.permission.INTERNET`.
 - A running sync owns an Android `dataSync` foreground service with a partial wake
   lock and a high-performance Wi-Fi lock, plus an ongoing notification with the
   album, progress and upload rate. The sync therefore continues with the screen
-  locked or the app in the background. The service stops when the worker finishes.
-  A process kill still loses the in-memory result (retry reuses the uploaded
-  objects); Android 15 caps `dataSync` foreground services at six hours per day.
+  locked or the app in the background. The service stops when the last worker
+  finishes. A process kill still loses the in-memory result (retry reuses the
+  uploaded objects); Android 15 caps `dataSync` foreground services at six hours
+  per day.
+- Several albums can sync at once (1–4, default 2). A single **shared** upload
+  pool (1–16 workers, default 4) caps concurrent photos across all albums; extra
+  albums wait in the queue. Both values persist with the UGREENlink session and
+  are in the UGREEN settings.
+- **Pause sync** stops workers before the next photo across every album (the
+  in-flight photo finishes) and releases the wake/Wi-Fi locks; **Resume**
+  reacquires them and continues. The queue and active jobs are in memory, so a
+  process restart starts fresh.
 - The Android destination readback path is capped at 512 MiB per stream (the
   same materialization cap as source reads); a larger video cannot sync yet.
 - An interrupted write leaves a partial object at an immutable path; the next

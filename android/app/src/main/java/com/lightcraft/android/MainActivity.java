@@ -501,10 +501,7 @@ public final class MainActivity extends NativeActivity {
             switch (q.getString("op")) {
                 case "poll": { JSONArray a = new JSONArray(); JSONObject e; while ((e = events.poll()) != null) a.put(e); r.put("events", a); break; }
                 case "syncServiceStart": {
-                    Intent sync = new Intent(this, SyncService.class)
-                        .putExtra("title", q.optString("title", "Syncing"))
-                        .putExtra("total", q.optLong("total", 0));
-                    startForegroundService(sync);
+                    SyncService.start(this, q.optString("title", "Syncing"), q.optLong("total", 0));
                     r.put("value", true); break;
                 }
                 case "syncServiceUpdate": {
@@ -512,7 +509,11 @@ public final class MainActivity extends NativeActivity {
                     r.put("value", true); break;
                 }
                 case "syncServiceStop": {
-                    stopService(new Intent(this, SyncService.class));
+                    SyncService.finish(this);
+                    r.put("value", true); break;
+                }
+                case "syncServicePause": {
+                    SyncService.setPaused(q.optBoolean("paused", false));
                     r.put("value", true); break;
                 }
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;
