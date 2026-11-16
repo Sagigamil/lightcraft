@@ -64,6 +64,9 @@ impl Memory {
     fn files(&self) -> BTreeMap<String, Vec<u8>> {
         self.files.lock().unwrap().clone()
     }
+    fn remove_file(&self, path: &str) {
+        self.files.lock().unwrap().remove(path);
+    }
 }
 
 struct MemoryStorage {
@@ -91,6 +94,19 @@ impl DestinationStorage for MemoryStorage {
         source.read_to_end(&mut bytes)?;
         self.memory.files.lock().unwrap().insert(path.into(), bytes);
         Ok(())
+    }
+    fn size_of(&self, path: &str) -> std::result::Result<Option<u64>, destination::Error> {
+        Ok(self.memory.files().get(path).map(|bytes| bytes.len() as u64))
+    }
+    fn list_sized(&self, path: &str) -> std::result::Result<Vec<(String, u64)>, destination::Error> {
+        let files = self.memory.files();
+        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+        let mut out: Vec<(String, u64)> = files
+            .iter()
+            .filter_map(|(k, bytes)| k.strip_prefix(&prefix).filter(|k| !k.contains('/')).map(|k| (k.to_owned(), bytes.len() as u64)))
+            .collect();
+        out.sort();
+        Ok(out)
     }
 }
 
@@ -516,6 +532,84 @@ fn an_unreadable_original_is_skipped_and_kept_visible() {
     assert_eq!(again["files"], 2, "{again}");
     assert!(!s.photo_unreadable(missing));
     assert!(s.photo_on_destination(missing));
+}
+
+/// A resumed sync does not read the photos (or their destination copies) an earlier run already
+/// uploaded and verified: with the sources gone and every read of an uploaded object failing, the
+/// second sync still succeeds and publishes a new commit.
+#[test]
+fn a_resumed_sync_skips_photos_it_already_verified() {
+    struct Strict(MemoryStorage);
+    impl DestinationStorage for Strict {
+        fn list(&self, path: &str) -> std::result::Result<Vec<String>, destination::Error> {
+            self.0.list(path)
+        }
+        fn list_sized(&self, path: &str) -> std::result::Result<Vec<(String, u64)>, destination::Error> {
+            self.0.list_sized(path)
+        }
+        fn size_of(&self, path: &str) -> std::result::Result<Option<u64>, destination::Error> {
+            self.0.size_of(path)
+        }
+        fn read(&self, path: &str) -> std::result::Result<Box<dyn Read + Send>, destination::Error> {
+            if path.starts_with("originals/") {
+                return Err(destination::Error::Invalid(format!("{path} must not be read again")));
+            }
+            self.0.read(path)
+        }
+        fn write_new(&mut self, path: &str, source: &mut dyn Read) -> std::result::Result<(), destination::Error> {
+            self.0.write_new(path, source)
+        }
+    }
+    struct StrictIo(Memory);
+    impl DestinationIo for StrictIo {
+        fn storage(&self, _: DestinationKind, _: &str, _: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
+            Ok(Box::new(Strict(MemoryStorage { memory: self.0.clone() })))
+        }
+        fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+            Err(format!("{path}: the card is gone"))
+        }
+        fn uri_for(&self, _: DestinationKind, _: &str, _: &str, _: &str) -> std::result::Result<String, String> {
+            Err("no copy".into())
+        }
+    }
+
+    let memory = Memory::default();
+    let album = AlbumId(90_020);
+    let mut s =
+        session_with_album(&memory, album, &[(PhotoId(90_021), "content://source/one", b"one"), (PhotoId(90_022), "content://source/two", b"two")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Skip"})).unwrap();
+    let first = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(first["files"], 2, "{first}");
+
+    // The originals are gone and reading any uploaded object would fail: only the reuse path can
+    // finish this run.
+    memory.sources.lock().unwrap().clear();
+    memory.uris.lock().unwrap().clear();
+    s.set_destination_io(Arc::new(StrictIo(memory.clone())));
+    let again = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(again["files"], 2, "{again}");
+    assert_eq!(again["skipped"], json!([]), "{again}");
+    assert_eq!(again["revision"], 2, "a new commit is still published: {again}");
+    assert_eq!(status(&s, album)["dot"], "green");
+}
+
+/// Skipping is only for objects that are still there: one removed from the destination is uploaded
+/// and verified again in the same run.
+#[test]
+fn a_destination_object_that_vanished_is_uploaded_again() {
+    let memory = Memory::default();
+    let album = AlbumId(90_030);
+    let photo = PhotoId(90_031);
+    let mut s = session_with_album(&memory, album, &[(photo, "content://source/back", b"back")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Back"})).unwrap();
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    let original = s.destination_record(album).unwrap().photos[0].original_path.clone();
+    memory.remove_file(&original);
+
+    let again = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(again["files"], 1, "{again}");
+    assert_eq!(again["skipped"], json!([]), "{again}");
+    assert!(memory.files().contains_key(&original), "the missing original was uploaded again");
 }
 
 /// Deleting an album drops its destination binding (but never deletes anything on the

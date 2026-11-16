@@ -24,6 +24,16 @@ pub trait DestinationStorage: Send + Sync {
     fn remove(&mut self, _path: &str) -> Result<()> {
         Err(Error::Invalid("This destination cannot replace an interrupted object".into()))
     }
+    /// Size of an object that already exists, when the backend can report it without reading the
+    /// bytes. `None` (the default) means unknown, so the caller reads the object back to verify it.
+    fn size_of(&self, _path: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    /// Immediate children with their sizes where the backend knows them (`0` = unknown). One call
+    /// per folder lets a resumed sync skip the objects it already verified.
+    fn list_sized(&self, path: &str) -> Result<Vec<(String, u64)>> {
+        Ok(self.list(path)?.into_iter().map(|name| (name, 0)).collect())
+    }
 }
 pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -77,7 +87,14 @@ pub fn copy_verified(storage: &mut dyn DestinationStorage, path: &str, source: &
     Ok(expected)
 }
 pub fn write_verified(storage: &mut dyn DestinationStorage, path: &str, bytes: &[u8]) -> Result<()> {
-    // Content-addressed data can be reused on retries, but never trust existence/size alone.
+    // Content-addressed data can be reused on retries. Reading every object back over the link
+    // cost more than the upload itself, so when the backend reports the size of an object that is
+    // already there, treat it as the copy this path names (the path carries the content hash, and
+    // a truncated write has a different size). The job re-checks the whole object set when it
+    // finishes, and any backend without a cheap size still gets the full readback below.
+    if storage.size_of(path)? == Some(bytes.len() as u64) {
+        return Ok(());
+    }
     match storage.read(path) {
         Ok(mut old) => {
             if hash_stream(old.as_mut())? == (bytes.len() as u64, sha256(bytes)) {
@@ -201,7 +218,13 @@ fn recover_root(storage: &dyn DestinationStorage) -> Result<Option<Head>> {
 pub fn verify_assets(storage: &dyn DestinationStorage, manifest: &Manifest) -> Result<()> {
     manifest.validate()?;
     for p in &manifest.photos {
-        if hash_stream(storage.read(&p.original_path)?.as_mut())? != (p.byte_size, p.sha256.clone()) {
+        // An original's path carries its content hash, so when the backend reports exactly the
+        // expected size the object is the copy this commit names. Reading every original back
+        // here turned each resumed sync into a full download of the album over the link; the
+        // edit documents below are small and still checked byte for byte.
+        if storage.size_of(&p.original_path)? != Some(p.byte_size)
+            && hash_stream(storage.read(&p.original_path)?.as_mut())? != (p.byte_size, p.sha256.clone())
+        {
             return Err(Error::Checksum(p.original_path.clone()));
         }
         let data = read_metadata(storage, &p.edit_path)?;

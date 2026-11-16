@@ -437,6 +437,30 @@ impl DestinationStorage for LocalStorage {
             Err(e) => Err(destination::Error::Io(e)),
         }
     }
+    fn size_of(&self, path: &str) -> std::result::Result<Option<u64>, destination::Error> {
+        match std::fs::metadata(self.path(path)?) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(destination::Error::Io(e)),
+        }
+    }
+    fn list_sized(&self, path: &str) -> std::result::Result<Vec<(String, u64)>, destination::Error> {
+        let dir = self.path(path)?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(destination::Error::Io(e)),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str() {
+                out.push((name.to_string(), entry.metadata().map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
 }
 
 /// Status shown by `destination.status`, the sidebar dot and album details.
@@ -539,6 +563,10 @@ impl DestinationJob {
             return Err("The destination album has a different identity; refusing to overwrite it".into());
         }
         progress(DestinationProgress { total_bytes, total_files, stage: 3, ..Default::default() });
+        // What the destination already holds, listed once (a folder at a time): the re-check for
+        // photos an earlier run uploaded and verified. Anything missing or the wrong size below is
+        // uploaded again instead of being trusted.
+        let present = destination_presence(storage.as_mut());
         let mut manifest = match &head {
             Some(head) => head.manifest.clone(),
             None => {
@@ -611,115 +639,29 @@ impl DestinationJob {
                         // The UI shows an orange cloud for the photos actually in this stage (not
                         // the queued ones) while the worker reads, uploads and verifies.
                         let _uploading = begin_photo_upload(photo.id);
-                        let outcome = (|| -> std::result::Result<Stage, String> {
-                            let fingerprint = photo_fingerprint(photo);
-                            let old = record.photos.iter().find(|b| b.catalog_id == photo.id).cloned();
-                            let mut bound = match old {
-                                Some(b) => b,
-                                None => BoundPhoto {
-                                    catalog_id: photo.id,
-                                    photo_id: stable_photo_id(&record.album_id, photo.id),
-                                    original_path: String::new(),
-                                    edit_path: String::new(),
-                                    sha256: String::new(),
-                                    edit_sha256: String::new(),
-                                    byte_size: 0,
-                                    edit_revision: 0,
-                                    fingerprint: 0,
-                                },
-                            };
+                        let stage = |stage: u8| {
                             progress(DestinationProgress {
                                 completed_bytes: completed.load(Ordering::Relaxed),
                                 total_bytes,
                                 files: files_done.load(Ordering::Relaxed),
                                 total_files,
-                                stage: 4,
-                            });
-                            let bytes = match read_photo_bytes(io, photo, &record, &self.copies) {
-                                Ok(bytes) => bytes,
-                                // No local file and no verified copy in any album: nothing to
-                                // upload, and retrying cannot help until the file is restored.
-                                // Skip this photo so the rest of the album still syncs.
-                                Err(e) if !retryable_error(&e) => return Ok(Stage::Unreadable),
-                                Err(e) => return Err(e),
-                            };
-                            progress(DestinationProgress {
-                                completed_bytes: completed.load(Ordering::Relaxed),
-                                total_bytes,
-                                files: files_done.load(Ordering::Relaxed),
-                                total_files,
-                                stage: 5,
-                            });
-                            let hash = destination::sha256(&bytes);
-                            let size = bytes.len() as u64;
-                            if bound.sha256 != hash || bound.byte_size != size || bound.original_path.is_empty() {
-                                let ext: String = photo
-                                    .file_name
-                                    .rsplit('.')
-                                    .next()
-                                    .unwrap_or("bin")
-                                    .chars()
-                                    .filter(char::is_ascii_alphanumeric)
-                                    .take(12)
-                                    .collect();
-                                bound.original_path = format!("originals/{}-{}.{}", bound.photo_id, &hash[..16.min(hash.len())], ext);
-                                bound.sha256 = hash;
-                                bound.byte_size = size;
-                            }
-                            destination::write_verified(storage.as_mut(), &bound.original_path, &bytes).map_err(|e| e.to_string())?;
-                            // The small unedited image for the grid (the app renders the current
-                            // edits on top of it). It is content-addressed by the original, so an
-                            // edit never rewrites or re-uploads it; without it the reader falls
-                            // back to the original.
-                            if let Some(thumb_path) = destination::thumb_path_for(&bound.original_path)
-                                && let Some(thumb) = crate::files::destination_thumb(&bytes, 512)
-                                && let Err(e) = destination::write_verified(storage.as_mut(), &thumb_path, &thumb)
-                            {
-                                // A thumbnail is a cache: never fail an otherwise verified photo.
-                                log::warn!("destination: thumbnail {thumb_path}: {e}");
-                            }
-                            progress(DestinationProgress {
-                                completed_bytes: completed.load(Ordering::Relaxed),
-                                total_bytes,
-                                files: files_done.load(Ordering::Relaxed),
-                                total_files,
-                                stage: 6,
-                            });
-                            let edit = EditDocument {
-                                schema_version: 1,
-                                photo_id: bound.photo_id.clone(),
-                                revision: 1,
-                                base_revision: 0,
-                                photo: destination::portable_snapshot(photo),
-                            };
-                            let mut edit_changed = false;
-                            if bound.edit_revision == 0 {
-                                bound.edit_revision = 1;
-                                bound.fingerprint = fingerprint;
-                                edit_changed = true;
-                            } else if bound.fingerprint != fingerprint || bound.edit_sha256.is_empty() {
-                                bound.edit_revision = bound.edit_revision.saturating_add(1).max(2);
-                                bound.fingerprint = fingerprint;
-                                edit_changed = true;
-                            }
-                            if edit_changed || bound.edit_path.is_empty() {
-                                bound.edit_path = format!("edits/{}-r{}.json", bound.photo_id, bound.edit_revision);
-                            }
-                            let doc = EditDocument { revision: bound.edit_revision, base_revision: bound.edit_revision.saturating_sub(1), ..edit };
-                            let edit_bytes = serde_json::to_vec_pretty(&doc).map_err(|e| format!("edit document: {e}"))?;
-                            destination::write_verified(storage.as_mut(), &bound.edit_path, &edit_bytes).map_err(|e| e.to_string())?;
-                            bound.edit_sha256 = destination::sha256(&edit_bytes);
-                            let portable = PortablePhoto {
-                                id: bound.photo_id.clone(),
-                                filename: photo.file_name.clone(),
-                                original_path: bound.original_path.clone(),
-                                byte_size: bound.byte_size,
-                                sha256: bound.sha256.clone(),
-                                edit_path: bound.edit_path.clone(),
-                                edit_sha256: bound.edit_sha256.clone(),
-                            };
-                            Ok(Stage::Synced(bound, portable))
-                        })();
+                                stage,
+                            })
+                        };
+                        let outcome = sync_photo(
+                            io,
+                            photo,
+                            record.photos.iter().find(|b| b.catalog_id == photo.id),
+                            &record,
+                            &self.copies,
+                            storage.as_mut(),
+                            &present,
+                            &stage,
+                        )
+                        .map(|synced| match synced {
+                            Some((bound, portable)) => Stage::Synced(bound, portable),
+                            None => Stage::Unreadable,
+                        });
                         match outcome {
                             Ok(Stage::Synced(bound, portable)) => {
                                 if let Ok(mut list) = finished.lock() {
@@ -1468,6 +1410,135 @@ impl Session {
 
 fn destination_available(io: &Arc<dyn DestinationIo>, config: &DestinationConfig) -> bool {
     io.storage(config.kind, &config.root, &config.path).is_ok_and(|s| s.list("").is_ok())
+}
+
+/// Sizes of the objects a job can already find on the destination: one listing per folder, so a
+/// resumed sync does not spend a request per photo to discover that they are all there.
+fn destination_presence(storage: &mut dyn DestinationStorage) -> BTreeMap<String, u64> {
+    let mut present = BTreeMap::new();
+    for dir in ["originals", "edits", "thumbnails"] {
+        let Ok(entries) = storage.list_sized(dir) else { continue };
+        for (name, size) in entries {
+            present.insert(format!("{dir}/{name}"), size);
+        }
+    }
+    present
+}
+
+/// Is this committed binding still exactly what the album would upload now, with both objects on
+/// the destination? Then the earlier run's verification still stands and the photo can be skipped.
+fn binding_is_current(bound: &BoundPhoto, fingerprint: u64, present: &BTreeMap<String, u64>) -> bool {
+    bound.edit_revision > 0
+        && bound.fingerprint == fingerprint
+        && !bound.sha256.is_empty()
+        && bound.byte_size > 0
+        && !bound.original_path.is_empty()
+        && !bound.edit_path.is_empty()
+        && present.get(&bound.original_path).is_some_and(|size| *size == bound.byte_size)
+        && present.contains_key(&bound.edit_path)
+}
+
+fn portable_of(photo: &Photo, bound: &BoundPhoto) -> PortablePhoto {
+    PortablePhoto {
+        id: bound.photo_id.clone(),
+        filename: photo.file_name.clone(),
+        original_path: bound.original_path.clone(),
+        byte_size: bound.byte_size,
+        sha256: bound.sha256.clone(),
+        edit_path: bound.edit_path.clone(),
+        edit_sha256: bound.edit_sha256.clone(),
+    }
+}
+
+/// Read one photo, upload and verify its original and edit document. `old` is the album's committed
+/// binding; when it is still current the photo is skipped entirely (`present` is the destination
+/// listing that re-checks those objects). `None` means no readable original, which the caller
+/// turns into a red cloud rather than a failed album. `stage` reports the coarse progress stages.
+fn sync_photo(
+    io: &Arc<dyn DestinationIo>,
+    photo: &Photo,
+    old: Option<&BoundPhoto>,
+    record: &DestinationRecord,
+    copies: &BTreeMap<PhotoId, String>,
+    storage: &mut dyn DestinationStorage,
+    present: &BTreeMap<String, u64>,
+    stage: &dyn Fn(u8),
+) -> std::result::Result<Option<(BoundPhoto, PortablePhoto)>, String> {
+    let fingerprint = photo_fingerprint(photo);
+    let mut bound = match old {
+        Some(b) => b.clone(),
+        None => BoundPhoto {
+            catalog_id: photo.id,
+            photo_id: stable_photo_id(&record.album_id, photo.id),
+            original_path: String::new(),
+            edit_path: String::new(),
+            sha256: String::new(),
+            edit_sha256: String::new(),
+            byte_size: 0,
+            edit_revision: 0,
+            fingerprint: 0,
+        },
+    };
+    // Already uploaded and verified by an earlier run, and nothing about the photo changed since.
+    if binding_is_current(&bound, fingerprint, present) {
+        let portable = portable_of(photo, &bound);
+        return Ok(Some((bound, portable)));
+    }
+    stage(4);
+    let bytes = match read_photo_bytes(io, photo, record, copies) {
+        Ok(bytes) => bytes,
+        // No local file and no verified copy in any album: nothing to upload, and retrying
+        // cannot help until the file is restored. Skip this photo so the rest still syncs.
+        Err(e) if !retryable_error(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    stage(5);
+    let hash = destination::sha256(&bytes);
+    let size = bytes.len() as u64;
+    if bound.sha256 != hash || bound.byte_size != size || bound.original_path.is_empty() {
+        let ext: String = photo.file_name.rsplit('.').next().unwrap_or("bin").chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+        bound.original_path = format!("originals/{}-{}.{}", bound.photo_id, &hash[..16.min(hash.len())], ext);
+        bound.sha256 = hash;
+        bound.byte_size = size;
+    }
+    destination::write_verified(storage, &bound.original_path, &bytes).map_err(|e| e.to_string())?;
+    // The small unedited image for the grid (the app renders the current edits on top of it). It
+    // is content-addressed by the original, so an edit never rewrites or re-uploads it; without
+    // it the reader falls back to the original.
+    if let Some(thumb_path) = destination::thumb_path_for(&bound.original_path)
+        && let Some(thumb) = crate::files::destination_thumb(&bytes, 512)
+        && let Err(e) = destination::write_verified(storage, &thumb_path, &thumb)
+    {
+        // A thumbnail is a cache: never fail an otherwise verified photo.
+        log::warn!("destination: thumbnail {thumb_path}: {e}");
+    }
+    stage(6);
+    let edit = EditDocument {
+        schema_version: 1,
+        photo_id: bound.photo_id.clone(),
+        revision: 1,
+        base_revision: 0,
+        photo: destination::portable_snapshot(photo),
+    };
+    let mut edit_changed = false;
+    if bound.edit_revision == 0 {
+        bound.edit_revision = 1;
+        bound.fingerprint = fingerprint;
+        edit_changed = true;
+    } else if bound.fingerprint != fingerprint || bound.edit_sha256.is_empty() {
+        bound.edit_revision = bound.edit_revision.saturating_add(1).max(2);
+        bound.fingerprint = fingerprint;
+        edit_changed = true;
+    }
+    if edit_changed || bound.edit_path.is_empty() {
+        bound.edit_path = format!("edits/{}-r{}.json", bound.photo_id, bound.edit_revision);
+    }
+    let doc = EditDocument { revision: bound.edit_revision, base_revision: bound.edit_revision.saturating_sub(1), ..edit };
+    let edit_bytes = serde_json::to_vec_pretty(&doc).map_err(|e| format!("edit document: {e}"))?;
+    destination::write_verified(storage, &bound.edit_path, &edit_bytes).map_err(|e| e.to_string())?;
+    bound.edit_sha256 = destination::sha256(&edit_bytes);
+    let portable = portable_of(photo, &bound);
+    Ok(Some((bound, portable)))
 }
 
 /// Read the photo's original from its source, else from its verified destination fallback.

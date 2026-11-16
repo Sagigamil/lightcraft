@@ -394,6 +394,16 @@ impl DestinationStorage for UgreenStorage {
         }
         self.client.trash(&self.full(path)).map_err(|e| io_at("remove", e))
     }
+    /// One parent listing gives the size, so an object already on the NAS is not downloaded again
+    /// just to re-hash it on a resumed sync.
+    fn size_of(&self, path: &str) -> Result<Option<u64>, DestError> {
+        Ok(self.client.stat(&self.full(path)).map_err(|e| io_at("stat", e))?.map(|entry| entry.size))
+    }
+    fn list_sized(&self, path: &str) -> Result<Vec<(String, u64)>, DestError> {
+        let full = self.full(path);
+        let entries = self.client.list_dir(&full, 3).map_err(|e| io_at("list", e))?;
+        Ok(entries.into_iter().filter(|e| !e.is_dir).map(|e| (e.name, e.size)).collect())
+    }
 }
 
 fn join(base: &str, relative: &str) -> String {

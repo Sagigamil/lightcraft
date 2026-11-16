@@ -48,12 +48,19 @@ it at storage time; there is **no WebDAV or protocol fallback**.
 `destination.sync`:
 
 1. Reads every catalog original (from the SD source, else its verified
-   destination fallback).
+   destination fallback) — except photos whose committed binding is unchanged:
+   those are already uploaded and verified, so the run skips them and only
+   checks that the objects are still on the destination (one listing per
+   folder). A photo that changed, or whose object vanished, takes the full path.
 2. Streams it to a new destination object and reads it back to compute SHA-256.
+   An object that already exists at the same content-addressed path with the
+   expected size is reused instead of re-uploaded and re-read: the path carries
+   the content hash and a truncated write has a different size.
 3. Writes the photo's edit document under a new revision path when its portable
    state changed.
-4. Publishes a new manifest commit only after every original and edit document
-   verifies, with the previous commit as parent.
+4. Publishes a new manifest commit only after the manifest's originals are on
+   the destination at the expected size and every edit document verifies, with
+   the previous commit as parent.
 5. Records the verified token/revision in the durable ledger and sets each
    photo's fallback to the destination document URI. When the SD source is
    gone, rendering, previews, merge and export read the fallback.

@@ -312,6 +312,11 @@ impl Client {
     /// Whether a file or directory exists. The parent listing is tried with the shared and
     /// personal root types, so a standard user and an admin both work.
     pub fn exists(&self, path: &str) -> Result<bool, Error> {
+        Ok(self.stat(path)?.is_some())
+    }
+
+    /// The listing entry for `path` (name, size, mtime) when it exists, from one parent listing.
+    pub fn stat(&self, path: &str) -> Result<Option<Entry>, Error> {
         let (dir, name) = split_path(path)?;
         let mut parents = vec![dir.to_string()];
         if dir == "/" {
@@ -320,13 +325,13 @@ impl Client {
         for parent in parents {
             for kind in [3u32, 4u32] {
                 if let Ok(entries) = self.list_dir(&parent, kind)
-                    && entries.iter().any(|e| e.name.eq_ignore_ascii_case(name))
+                    && let Some(entry) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(name))
                 {
-                    return Ok(true);
+                    return Ok(Some(entry));
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Create a folder (and its parents when `recursive`). A concurrent worker creating the same
