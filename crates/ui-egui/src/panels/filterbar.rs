@@ -24,8 +24,8 @@ const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 5.0;
 /// Space between groups on a row.
 const GROUP_GAP: f32 = 14.0;
-/// Number of groups (see `GROUPS` ids in [`show`]).
-const GROUPS: usize = 9;
+/// Number of groups (see `show`).
+const GROUPS: usize = 10;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -111,7 +111,7 @@ fn short(s: String) -> String {
 
 /// Initial width guesses so the first frame already wraps sensibly.
 fn default_widths() -> Vec<f32> {
-    vec![200.0, 118.0, 190.0, 100.0, 120.0, 100.0, 90.0, 100.0, 320.0]
+    vec![200.0, 118.0, 190.0, 100.0, 120.0, 100.0, 90.0, 100.0, 150.0, 320.0]
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -326,6 +326,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             let mut items = vec![("Any keyword".to_string(), json!({"keyword": Value::Null}), current.is_none())];
                             items.extend(keywords.iter().map(|v| (v.clone(), json!({"keyword": v}), current.as_deref() == Some(v.as_str()))));
                             picker(app, ui, "keyword", &short(current.unwrap_or_else(|| "Keyword".to_string())), f.keyword.is_some(), items);
+                        }
+                        // where the photo lives: its own file on this device and/or a verified
+                        // copy on the destination (both on = "on the device and on the cloud")
+                        8 => {
+                            caption(ui, "Storage");
+                            for (id, icon, tip, on, key) in [
+                                ("storageDevice", Icon::Device, "On this device", f.on_device, "onDevice"),
+                                ("storageCloud", Icon::Cloud, "On the cloud (synced)", f.on_cloud, "onCloud"),
+                            ] {
+                                let resp = toggle(ui, id, on, tip, |p, r, c| paint(p, r, icon, c));
+                                if resp.clicked() {
+                                    filter(app, json!({ (key): !on }));
+                                }
+                            }
                         }
                         // save / clear / presets
                         _ => {

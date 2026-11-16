@@ -814,7 +814,23 @@ fn smart_previews_folder_is_chosen_per_library() {
     assert_eq!(again.execute("library.smartPreviewsLocation", &json!({})).unwrap()["path"], to.to_string_lossy().as_ref());
 
     // offline original: the render comes from the proxy in the chosen folder
-    std::fs::rename(&src, src.with_extension("offline")).unwrap();
+    // (a Windows handle can linger in a finished preview worker: retry the directory move)
+    let offline = src.with_extension("offline");
+    let mut moved = false;
+    let mut last = None;
+    for _ in 0..100 {
+        match std::fs::rename(&src, &offline) {
+            Ok(()) => {
+                moved = true;
+                break;
+            }
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    assert!(moved, "can't move the source away: {last:?}");
     again.media.forget(id);
     again.render_now(id, 48, 32).expect("renders from the smart preview in the chosen folder");
 

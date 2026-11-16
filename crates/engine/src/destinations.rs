@@ -923,6 +923,7 @@ impl Session {
     pub(crate) fn rebuild_destination_photos(&mut self) {
         self.destination_photos =
             self.destinations.records.iter().flat_map(|r| r.photos.iter().filter(|b| !b.original_path.is_empty()).map(|b| b.catalog_id)).collect();
+        self.destination_revision = self.destination_revision.wrapping_add(1);
     }
 
     pub fn destination_record(&self, id: AlbumId) -> Option<&DestinationRecord> {

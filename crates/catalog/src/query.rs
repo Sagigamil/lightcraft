@@ -42,6 +42,14 @@ pub struct Filter {
     pub flags: Vec<Flag>,
     pub kind: Option<MediaKind>,
     pub edited: Option<bool>,
+    /// The photo's own file is on this device. Applied by the engine, whose availability cache
+    /// the catalog cannot see (unknown counts as present until the background check answers).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_device: bool,
+    /// A verified destination copy exists. Applied by the engine, whose destination records the
+    /// catalog cannot see.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_cloud: bool,
     pub album: Option<AlbumId>,
     /// Show "Recently Deleted" instead of the library.
     pub deleted: bool,

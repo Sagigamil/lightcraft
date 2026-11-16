@@ -209,6 +209,8 @@ pub struct Session {
     pub destinations: destinations::Destinations,
     /// Photos with a verified destination copy (the cloud badge in the UI).
     pub destination_photos: std::collections::HashSet<PhotoId>,
+    /// Bumped whenever the destination index changes: the storage filter's view key includes it.
+    pub destination_revision: u64,
     /// Storage operations for destination albums; the Android host installs its SAF backend.
     pub destination_io: Option<std::sync::Arc<dyn destinations::DestinationIo>>,
     /// Identity of current library opening; refreshed only after a successful open.
@@ -305,6 +307,7 @@ impl Session {
             library: None,
             destinations: destinations::Destinations::default(),
             destination_photos: Default::default(),
+            destination_revision: 0,
             #[cfg(not(target_arch = "wasm32"))]
             destination_io: Some(Arc::new(destinations::LocalDestinationIo)),
             #[cfg(target_arch = "wasm32")]
@@ -688,6 +691,13 @@ impl Session {
             // the view fills in as the background checks find files gone
             key.1.push_str(&format!("|{}", self.media.availability.generation()));
         }
+        if self.filter.on_device && self.media.availability.is_background() {
+            // a file appearing or going away changes which photos match
+            key.1.push_str(&format!("|d{}", self.media.availability.generation()));
+        }
+        if self.filter.on_cloud {
+            key.1.push_str(&format!("|c{}", self.destination_revision));
+        }
         if self.visible_key.as_ref() != Some(&key) {
             // "in the last N days" rules count back from the session's clock
             lightcraft_catalog::rules::set_now(Some((self.clock)()));
@@ -710,12 +720,42 @@ impl Session {
                 self.library_folder = None;
                 return self.visible();
             }
+            // Storage badges are not catalog state: the engine answers them from the availability
+            // cache and the destination index. Both set means "on this device and on the cloud".
+            if self.filter.on_device || self.filter.on_cloud {
+                let (device, cloud) = (self.filter.on_device, self.filter.on_cloud);
+                visible.retain(|id| {
+                    if cloud && !self.photo_on_destination(*id) {
+                        return false;
+                    }
+                    if device {
+                        let Some(p) = self.catalog.photo(*id) else { return false };
+                        let on_device = match &p.source {
+                            // unknown counts as present until the background check answers
+                            lightcraft_catalog::Source::File { path } if !path.starts_with("ugreen://") => {
+                                self.media.availability.exists(path) != Some(false)
+                            }
+                            _ => false,
+                        };
+                        if !on_device {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            let filter_without_storage = {
+                let mut f = self.filter.clone();
+                f.on_device = false;
+                f.on_cloud = false;
+                f
+            };
             if matches!(self.source, LibrarySource::Album(_))
                 && self.sort.key == lightcraft_catalog::SortKey::CaptureDate
                 && let LibrarySource::Album(a) = self.source
                 && let Some(al) = self.catalog.album(a)
                 && !al.is_smart()
-                && self.filter == Filter::default()
+                && filter_without_storage == Filter::default()
             {
                 let order = al.photos.clone();
                 visible.sort_by_key(|id| order.iter().position(|x| x == id).unwrap_or(usize::MAX));

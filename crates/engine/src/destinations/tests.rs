@@ -387,6 +387,47 @@ fn a_photo_in_the_upload_stage_is_marked_uploading() {
     assert!(!photo_uploading(id));
 }
 
+/// The filter bar's storage toggles are answered by the engine: "on the cloud" from the
+/// destination index, "on this device" from the availability cache (unknown counts as present, so
+/// the list does not flash empty while the probes run).
+#[test]
+fn the_storage_filter_selects_device_and_destination_photos() {
+    let memory = Memory::default();
+    let album = AlbumId(90_012);
+    let one = PhotoId(90_012);
+    let two = PhotoId(90_013);
+    let mut s = session_with_album(&memory, album, &[(one, "content://source/one", b"one"), (two, "content://source/two", b"two")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Storage"})).unwrap();
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    // a photo added after the sync is on this device only
+    let three = PhotoId(90_014);
+    memory.put_source("content://source/three", b"three");
+    s.execute_fn("test.three", |s| {
+        let mut p = Photo::new(three, Source::File { path: "content://source/three".into() }, "three.jpg", "JPEG", 8, 8, "2026-11-15");
+        p.file_size = 5;
+        s.commit(
+            "Add",
+            Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(p) }, Op::SetAlbumPhotos { id: album, photos: vec![one, two, three] }] },
+        )?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    // one and three exist on this device, two was deleted
+    s.media.availability.set_probe(Arc::new(|path: &str| path != "content://source/two"));
+    let sorted = |v: &[PhotoId]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    s.filter.on_cloud = true;
+    assert_eq!(sorted(s.visible()), vec![one, two], "verified copies");
+    s.filter.on_cloud = false;
+    s.filter.on_device = true;
+    assert_eq!(sorted(s.visible()), vec![one, three], "two is gone from this device");
+    s.filter.on_cloud = true;
+    assert_eq!(sorted(s.visible()), vec![one], "on the device and on the cloud");
+}
+
 /// The UI's storage badges: a photo is "on destination" once a sync verified its copy, and "on
 /// device" while its own file is present.
 #[test]

@@ -1300,6 +1300,11 @@ fn covers_other_disks(s: &Session, path: &str, ids: &[PhotoId]) -> bool {
 /// its rules with the filter bar's settings on top.
 fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
     use lightcraft_catalog::Filter;
+    // Storage badges filter device/destination state, which the catalog cannot evaluate: they are
+    // a view filter, never part of a smart album's rules.
+    let mut view = s.filter.clone();
+    view.on_device = false;
+    view.on_cloud = false;
     let smart = match s.source {
         LibrarySource::Album(a) => s.catalog.album(a).and_then(|a| a.smart.as_deref().cloned()),
         _ => None,
@@ -1307,7 +1312,7 @@ fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
     match smart {
         Some(base) => {
             // overlay the fields the filter bar changed
-            let cur = serde_json::to_value(&s.filter).unwrap_or_default();
+            let cur = serde_json::to_value(&view).unwrap_or_default();
             let def = serde_json::to_value(Filter::default()).unwrap_or_default();
             let mut patch = serde_json::Map::new();
             if let (Some(c), Some(d)) = (cur.as_object(), def.as_object()) {
@@ -1320,7 +1325,7 @@ fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             merge_rules(&base, &Value::Object(patch), "", &s.catalog).unwrap_or(base)
         }
         None => {
-            let mut f = s.source.to_filter(&s.filter, &s.catalog);
+            let mut f = s.source.to_filter(&view, &s.catalog);
             f.deleted = false;
             if s.source == LibrarySource::LibraryFolder {
                 f.library_folder = s.library_folder.clone();

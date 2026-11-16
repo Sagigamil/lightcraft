@@ -420,6 +420,15 @@ fn scale_100k_library_queries() {
 fn a_library_open_elsewhere_is_refused() {
     let dir = temp_dir("locked");
     let mut s = open(&dir, true);
+    // The owner compacts in the background and rewrites catalog.log: stop that while we compare
+    // the log around the refused opener (it made this test flaky under load).
+    if let Some(lib) = s.library.as_mut() {
+        lib.journal_mut().policy = lightcraft_catalog::SnapshotPolicy { max_records: usize::MAX, max_bytes: u64::MAX };
+    }
+    while s.library.as_ref().is_some_and(|l| l.journal().snapshot_running()) {
+        s.persist_if_dirty();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     s.execute("photo.rate", &json!({"rating": 3})).unwrap();
     let log = std::fs::read(dir.join("catalog.log")).unwrap();
 
