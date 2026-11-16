@@ -153,6 +153,8 @@ struct App {
     sync_queue: VecDeque<u64>,
     /// Upload-rate sample: bytes at `speed_at`, smoothed bytes/second.
     speed_bytes: u64,
+    /// Verified bytes at `speed_at`, the second basis for the rate (see [`Self::poll`]).
+    speed_verified: u64,
     speed_at: Instant,
     speed: f64,
     /// When the current batch of sync jobs started; the ETA uses the average progress since then,
@@ -514,6 +516,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 sync_jobs: Vec::new(),
                 sync_queue: VecDeque::new(),
                 speed_bytes: 0,
+                speed_verified: 0,
                 speed_at: Instant::now(),
                 speed: 0.0,
                 sync_started: Instant::now(),
@@ -785,6 +788,9 @@ impl App {
                 return Err(e.to_string());
             }
         };
+        // A new attempt clears the previous error at once: the strip then shows live progress
+        // instead of the old failure, which looked like the new attempt had already failed.
+        self.inner.session.destination_start(lightcraft_catalog::AlbumId(id));
         let io = self.inner.session.destination_io.clone().ok_or("Destination storage is unavailable")?;
         // Keep the process alive while the screen is locked or the app is backgrounded. The
         // service only provides lifetime/locks and the notification; the Rust worker does the work.
@@ -887,6 +893,7 @@ impl App {
         self.sync_jobs.push(SyncJob { album: id, name: name.to_string(), rx, progress });
         if self.sync_jobs.len() == 1 {
             self.speed_bytes = lightcraft_ugreen::upload_bytes();
+            self.speed_verified = 0;
             self.speed_at = Instant::now();
             self.speed = 0.0;
             self.sync_started = Instant::now();
@@ -1001,11 +1008,18 @@ impl App {
             let now = Instant::now();
             let elapsed = now.duration_since(self.speed_at).as_secs_f64();
             if elapsed >= 1.0 {
-                let total = lightcraft_ugreen::upload_bytes();
-                let delta = total.saturating_sub(self.speed_bytes);
+                // Two live measures: bytes accepted by the NAS (per upload slice) and bytes the
+                // job has verified (a photo's original plus its edit). Use whichever moved most:
+                // during verification reads, and when a resumed sync only re-checks objects that
+                // are already uploaded, the slice counter legitimately stays flat while the job
+                // still makes progress — showing 0 KB/s there looked like a stall.
+                let uploaded = lightcraft_ugreen::upload_bytes();
+                let verified: u64 = self.sync_jobs.iter().map(|job| job.progress.completed.load(Ordering::Relaxed)).sum();
+                let delta = uploaded.saturating_sub(self.speed_bytes).max(verified.saturating_sub(self.speed_verified));
                 let instant = delta as f64 / elapsed;
                 self.speed = if self.speed <= 0.0 { instant } else { self.speed * 0.4 + instant * 0.6 };
-                self.speed_bytes = total;
+                self.speed_bytes = uploaded;
+                self.speed_verified = verified;
                 self.speed_at = now;
             }
         } else {
@@ -1568,6 +1582,7 @@ impl eframe::App for App {
                     job.progress.total.load(Ordering::Relaxed),
                 )
             });
+            let total_files = job.map(|job| usize::try_from(job.progress.total_files.load(Ordering::Relaxed)).unwrap_or(0)).unwrap_or(files);
             let retrying = job.is_some_and(|job| job.progress.retrying.load(Ordering::Relaxed) != 0);
             let label = if live && status.paused {
                 "Paused".to_string()
@@ -1587,18 +1602,33 @@ impl eframe::App for App {
                         lightcraft_catalog::destination::SyncDot::Green => egui::Color32::from_rgb(52, 170, 85),
                     };
                     ui.colored_label(color, "*");
-                    ui.label(format!("{label} - {files} file(s), {completed} / {total} bytes"));
+                    ui.label(format!("{label} - {files}/{total_files} file(s), {completed} / {total} bytes"));
                     let progress = if total == 0 { 0.0 } else { completed as f32 / total as f32 };
                     ui.add(egui::ProgressBar::new(progress).desired_width(140.0).show_percentage());
                     if live {
                         ui.label(format!("↑ {}", speed_text(self.speed)));
                     }
-                    if status.error.is_some() {
+                    // A stored failure belongs to the last finished attempt: while a job runs it
+                    // would sit next to live progress and look like this attempt already failed.
+                    if !live && status.error.is_some() {
                         retry = true;
                     }
                 });
-                if let Some(error) = &status.error {
+                if !live && let Some(error) = &status.error {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                // Originals this album syncs around instead of failing: the tiles carry a red
+                // cloud, so say why here too.
+                if !live
+                    && let Some(record) = self.inner.session.destination_record(album)
+                    && !record.unreadable.is_empty()
+                {
+                    let text = if record.unreadable.len() == 1 {
+                        "1 original can't be read (red cloud)".to_string()
+                    } else {
+                        format!("{} originals can't be read (red cloud)", record.unreadable.len())
+                    };
+                    ui.colored_label(lightcraft_ui_egui::theme::Tokens::get(ui.ctx()).caution, text);
                 }
                 if retry {
                     let retry_button = ui.button("Retry sync");

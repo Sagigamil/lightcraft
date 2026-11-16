@@ -502,6 +502,13 @@ fn an_unreadable_original_is_skipped_and_kept_visible() {
     s.rebuild_destination_photos();
     assert!(s.photo_unreadable(missing));
 
+    // A new attempt clears the previous error instead of showing it next to live progress.
+    s.destination_fail(album, "Can't read the original of 90012.jpg");
+    assert_eq!(status(&s, album)["error"], "Can't read the original of 90012.jpg");
+    s.destination_start(album);
+    assert!(status(&s, album)["error"].is_null(), "starting clears the old failure");
+    assert_eq!(status(&s, album)["dot"], "green", "the last verified state still stands");
+
     // Restoring the file clears the mark on the next sync.
     memory.put_source("content://source/missing", b"missing");
     let again = s.execute("destination.sync", &json!({"id": album.0})).unwrap();

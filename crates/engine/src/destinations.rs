@@ -1096,6 +1096,18 @@ impl Session {
         Ok(self.destination_status(id).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null))
     }
 
+    /// Clear a previous failure as soon as a new attempt starts, so the status strip shows live
+    /// progress instead of the error from the last run. The rest of the ledger is untouched.
+    pub fn destination_start(&mut self, id: AlbumId) {
+        let Some(record) = self.destinations.record_mut(id) else { return };
+        record.ledger.started = true;
+        record.ledger.error = None;
+        record.ledger.conflict = false;
+        if let Err(e) = self.save_destinations() {
+            log::error!("destinations: {e}");
+        }
+    }
+
     /// `destination.pause`: stop (or resume) this album only. The flag lives in the ledger, so the
     /// album stays paused across restarts until the user resumes it; automatic sync and the queue
     /// skip paused albums, and a running job stops before its next photo.
