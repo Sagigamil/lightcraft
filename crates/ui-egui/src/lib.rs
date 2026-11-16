@@ -123,6 +123,9 @@ pub struct Services {
     /// (Android's Storage Access Framework): without `pick_folder`, the command then leaves the
     /// album id in [`state::UiState::request_folder_import`] for the host to take.
     pub host_folder_import: bool,
+    /// The host runs album syncs as background jobs (Android) and takes
+    /// [`state::UiState::request_sync`]; without it, **Sync Now** runs the command synchronously.
+    pub host_sync: bool,
     /// Open a Lightroom Classic `.lrcat` catalog for read-only import.
     pub pick_lightroom_catalog: Option<PickFolder>,
     /// Open a web link in the browser (Help menu, About, Discord button).

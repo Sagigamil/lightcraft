@@ -19,16 +19,19 @@ use std::sync::{Arc, Condvar, Mutex};
 /// Shared upload gate: at most `limit` photos are processed at once across every album job, and a
 /// global pause stops workers from starting the next photo (an in-flight photo finishes). Each
 /// running job gets a fair share `limit / jobs` so one huge album cannot starve a small one.
+/// `paused_albums` holds the per-album pauses the user set (persisted in `destinations.json`);
+/// a paused album's job stops instead of waiting, so the service and its locks are released.
 struct UploadGate {
     limit: usize,
     in_use: usize,
     paused: bool,
     jobs: BTreeSet<u64>,
     per_job: BTreeMap<u64, usize>,
+    paused_albums: BTreeSet<u64>,
 }
 
 static UPLOAD_GATE: Mutex<UploadGate> =
-    Mutex::new(UploadGate { limit: 4, in_use: 0, paused: false, jobs: BTreeSet::new(), per_job: BTreeMap::new() });
+    Mutex::new(UploadGate { limit: 4, in_use: 0, paused: false, jobs: BTreeSet::new(), per_job: BTreeMap::new(), paused_albums: BTreeSet::new() });
 static UPLOAD_CV: Condvar = Condvar::new();
 
 fn upload_gate() -> std::sync::MutexGuard<'static, UploadGate> {
@@ -53,6 +56,36 @@ pub fn set_sync_paused(paused: bool) {
 
 pub fn sync_paused() -> bool {
     upload_gate().paused
+}
+
+/// The engine's stop reason for a job whose album the user paused. It is not a failure: the host
+/// keeps the ledger's `paused` flag and shows "Paused" instead of an error.
+pub const PAUSED: &str = "Paused by the user";
+
+/// Pause or resume one album. The caller persists the flag (`destination.pause`); the gate makes a
+/// running job for that album stop before its next photo.
+pub fn set_album_paused(album: u64, paused: bool) {
+    let mut gate = upload_gate();
+    if paused {
+        gate.paused_albums.insert(album);
+    } else {
+        gate.paused_albums.remove(&album);
+    }
+    drop(gate);
+    UPLOAD_CV.notify_all();
+}
+
+pub fn album_paused(album: u64) -> bool {
+    upload_gate().paused_albums.contains(&album)
+}
+
+/// Replace the paused set from a library's ledger (called when a library opens, so pauses survive
+/// a restart). Albums are device-local ids; a different library replaces them.
+pub fn seed_paused_albums(albums: impl IntoIterator<Item = u64>) {
+    let mut gate = upload_gate();
+    gate.paused_albums = albums.into_iter().collect();
+    drop(gate);
+    UPLOAD_CV.notify_all();
 }
 
 /// Block until the user resumes a paused sync (used between retry attempts).
@@ -88,15 +121,20 @@ struct UploadPermit {
     job: u64,
 }
 
-fn acquire_upload_permit(job: u64) -> UploadPermit {
+/// Take one of this job's share of the pool. `None` means the user paused this album: the job
+/// ends (the host keeps the ledger's paused flag) instead of holding a thread and the lock.
+fn acquire_upload_permit(job: u64) -> Option<UploadPermit> {
     let mut gate = upload_gate();
     loop {
+        if gate.paused_albums.contains(&job) {
+            return None;
+        }
         let cap = (gate.limit / gate.jobs.len().max(1)).max(1);
         let used = gate.per_job.get(&job).copied().unwrap_or(0);
         if !gate.paused && gate.in_use < gate.limit && used < cap {
             gate.in_use += 1;
             *gate.per_job.entry(job).or_insert(0) += 1;
-            return UploadPermit { job };
+            return Some(UploadPermit { job });
         }
         gate = UPLOAD_CV.wait(gate).unwrap_or_else(|poisoned| poisoned.into_inner());
     }
@@ -135,6 +173,7 @@ pub fn retryable_error(message: &str) -> bool {
         "invalid album identity",
         "concurrent manifest revisions",
         "cannot replace an interrupted object",
+        "paused by the user",
     ];
     !PERMANENT.iter().any(|reason| lower.contains(reason))
 }
@@ -520,7 +559,15 @@ impl DestinationJob {
                         if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
                             break;
                         }
-                        let _permit = acquire_upload_permit(self.album.0);
+                        let Some(_permit) = acquire_upload_permit(self.album.0) else {
+                            // The user paused this album: stop the run, not an error.
+                            if let Ok(mut slot) = failure.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(PAUSED.to_string());
+                            }
+                            break;
+                        };
                         if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
                             break;
                         }
@@ -818,7 +865,10 @@ impl Session {
 
     fn destination_dot_of(&self, record: &DestinationRecord) -> SyncDot {
         let ledger = &record.ledger;
-        if !ledger.started {
+        if ledger.paused {
+            // A pause is deliberate: never look green (or grey) while the user has it stopped.
+            SyncDot::Orange
+        } else if !ledger.started {
             SyncDot::Grey
         } else if ledger.verified_revision == Some(ledger.revision)
             && ledger.committed_token.is_some()
@@ -946,6 +996,23 @@ impl Session {
         Ok(self.destination_status(id).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null))
     }
 
+    /// `destination.pause`: stop (or resume) this album only. The flag lives in the ledger, so the
+    /// album stays paused across restarts until the user resumes it; automatic sync, Sync All and
+    /// the queue skip paused albums, and a running job stops before its next photo.
+    pub fn destination_pause(&mut self, p: &Value) -> Result<Value> {
+        let id = album_id_param(p, "destination.pause")?;
+        let paused = p.get("paused").and_then(Value::as_bool).unwrap_or(true);
+        let record = self.destinations.record_mut(id).ok_or_else(|| EngineError::Other("This album has no destination".into()))?;
+        record.ledger.paused = paused;
+        self.save_destinations()?;
+        set_album_paused(id.0, paused);
+        Ok(json!({
+            "album": id.0,
+            "paused": paused,
+            "status": self.destination_status(id).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null),
+        }))
+    }
+
     /// `destination.status`: the persisted sync ledger (no destination I/O).
     pub fn destination_status_value(&self, p: &Value) -> Result<Value> {
         let id = album_id_param(p, "destination.status")?;
@@ -1031,9 +1098,13 @@ impl Session {
         }))
     }
 
-    /// Record a worker failure without touching the catalog.
+    /// Record a worker failure without touching the catalog. A per-album pause stops the job on
+    /// purpose, so it is never recorded as an error.
     pub fn destination_fail(&mut self, id: AlbumId, error: impl Into<String>) {
         let error = error.into();
+        if error == PAUSED {
+            return;
+        }
         if let Some(record) = self.destinations.record_mut(id) {
             record.ledger.started = true;
             record.ledger.error = Some(error.clone());
@@ -1045,11 +1116,32 @@ impl Session {
         }
     }
 
-    fn destination_sync_inner(&mut self, id: AlbumId, _p: &Value) -> Result<Value> {
+    fn destination_sync_inner(&mut self, id: AlbumId, p: &Value) -> Result<Value> {
         let io = io_or_error(self)?;
+        if self.destination_record(id).is_some_and(|r| r.ledger.paused) {
+            if p.get("resume").and_then(Value::as_bool).unwrap_or(false) {
+                self.destination_pause(&json!({"id": id.0, "paused": false}))?;
+            } else {
+                return Err(EngineError::Other("This album's sync is paused; resume it before syncing".into()));
+            }
+        }
         let job = self.destination_job(id)?;
         let result = job.run(&io).map_err(EngineError::Other)?;
         self.destination_apply(id, result)
+    }
+
+    /// Drop an album's destination binding (and its per-album pause) when the album itself is
+    /// deleted, so `destinations.json` does not keep an orphan record that auto-sync keeps
+    /// re-examining. The remote folder is left alone: nothing is deleted from the destination.
+    pub fn forget_destination(&mut self, id: AlbumId) {
+        if self.destinations.record(id).is_none() {
+            return;
+        }
+        self.destinations.remove(id);
+        set_album_paused(id.0, false);
+        if let Err(e) = self.save_destinations() {
+            log::error!("destinations: {e}");
+        }
     }
 
     /// `destination.release`: only when the album is green and available, and never against the

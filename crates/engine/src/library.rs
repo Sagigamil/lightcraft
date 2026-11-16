@@ -345,6 +345,8 @@ impl Session {
         // destination bindings: device-local, so a missing file simply means none configured
         self.destinations =
             settings.read::<crate::destinations::StoredDestinations>(files.as_mut(), crate::destinations::STORE_FILE).unwrap_or_default();
+        // A per-album pause is in the ledger: seed the upload gate so it survives a restart.
+        crate::destinations::seed_paused_albums(self.destinations.records.iter().filter(|r| r.ledger.paused).map(|r| r.album.0));
         // presets
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
             for p in &mut self.presets {

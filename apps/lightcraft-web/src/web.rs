@@ -228,6 +228,8 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         pick_folder: None,
         // no folder picker in the browser: an album has no Add Photos from Folder… here
         host_folder_import: false,
+        // the browser host runs syncs in its own worker; it does not take request_sync
+        host_sync: false,
     }
 }
 

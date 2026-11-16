@@ -390,6 +390,10 @@ pub struct UiState {
     /// pick a folder and imports it into that album (`library.import` with `album`).
     #[serde(skip)]
     pub request_folder_import: Option<u64>,
+    /// Sync this album now (or resume its per-album pause). Hosts with `Services::host_sync` take
+    /// it and start their background job; on the desktop the UI runs `destination.sync` itself.
+    #[serde(skip)]
+    pub request_sync: Option<u64>,
     /// Compare view: (select, candidate) photo ids.
     #[serde(skip)]
     pub compare: Option<(u64, u64)>,
@@ -654,6 +658,7 @@ impl Default for UiState {
             settings: AppSettings::default(),
             window_fullscreen: None,
             request_folder_import: None,
+            request_sync: None,
             filter_bar: false,
             local_roots: Vec::new(),
             local_browse_root: None,

@@ -410,8 +410,10 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             let _ = b.call(json!({"op":"open"}));
             vec![]
         })),
-        // an album's Add Photos from Folderג€¦ comes back to us (`request_folder_import`): SAF picks
+        // an album's Add Photos from Folder… comes back to us (`request_folder_import`): SAF picks
         host_folder_import: true,
+        // Sync Now / Resume sync ask for `request_sync`, and we start the background job.
+        host_sync: true,
         ..Default::default()
     };
     let mut inner = LightcraftApp::new(session, services);
@@ -569,7 +571,7 @@ impl App {
                     return;
                 }
                 self.inner.toast(ctx, format!("Syncing \"{name}\" to the destination…"));
-                match self.inner.run("destination.sync", json!({"id": id})) {
+                match self.inner.run("destination.sync", json!({"id": id, "resume": true})) {
                     Ok(v) => self.inner.toast(
                         ctx,
                         format!(
@@ -659,10 +661,25 @@ impl App {
         }
     }
 
+    /// An explicit sync request (Sync Now, Resume, Sync to UGREEN) clears a per-album pause and
+    /// starts the job. Automatic sync, Sync All and the queue skip a paused album instead, so the
+    /// pause survives until the user does this.
+    fn resume_album(&mut self, id: u64) -> Result<(), String> {
+        if self.inner.session.destination_record(lightcraft_catalog::AlbumId(id)).is_some_and(|r| r.ledger.paused) {
+            self.inner.run("destination.pause", json!({"id": id, "paused": false}))?;
+        }
+        self.sync_album_to_ugreen(id)
+    }
+
     /// Create `<selected shared folder>/<album name>` and sync the album through UGREENlink.
     fn sync_album_to_ugreen(&mut self, id: u64) -> Result<(), String> {
         let capacity = usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1);
         if self.sync_jobs.iter().any(|job| job.album == id) || self.sync_queue.contains(&id) {
+            return Ok(());
+        }
+        // A paused album is only started through `resume_album`; never by the queue or automatic
+        // sync, which filter it out but must not clear the flag as a side effect either.
+        if self.inner.session.destination_record(lightcraft_catalog::AlbumId(id)).is_some_and(|r| r.ledger.paused) {
             return Ok(());
         }
         if self.sync_jobs.len() >= capacity || lightcraft_engine::destinations::sync_paused() {
@@ -831,6 +848,10 @@ impl App {
         let capacity = usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1);
         while self.sync_jobs.len() < capacity {
             let Some(id) = self.sync_queue.pop_front() else { break };
+            // A paused album never starts from the queue; Resume starts it explicitly.
+            if self.inner.session.destination_record(lightcraft_catalog::AlbumId(id)).is_some_and(|r| r.ledger.paused) {
+                continue;
+            }
             let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into());
             if let Err(e) = self.sync_album_to_ugreen(id) {
                 self.inner.toast_error(ctx, format!("{name}: {e}"));
@@ -959,7 +980,7 @@ impl App {
                 let error_path = dir.join("sync-error.txt");
                 let _ = std::fs::remove_file(&error_path);
                 if let Some(id) = requested
-                    && let Err(e) = self.sync_album_to_ugreen(id)
+                    && let Err(e) = self.resume_album(id)
                 {
                     let _ = std::fs::write(error_path, e);
                 }
@@ -1035,14 +1056,26 @@ impl App {
                         .ok();
                 }
             }
-            // One-shot cleanup: empty the configured shared folder (its entries only, not the
-            // folder itself). Runs on a worker because a dozen relay round-trips take a while.
+            // One-shot cleanup: empty a folder on the destination. No content (or whitespace) means
+            // the configured shared folder; anything else is that absolute path, so one test album
+            // can be cleared without touching the others. Runs on a worker because a dozen relay
+            // round-trips take a while.
             let clear = dir.join("dest-clear-now");
             if clear.exists() {
+                let requested = std::fs::read_to_string(&clear).unwrap_or_default().trim().to_string();
                 let _ = std::fs::remove_file(&clear);
                 let log = dir.join("dest-clear.txt");
                 let configured = self.ugreen_ui.folder.trim().to_string();
-                let base = if configured.is_empty() { self.ugreen.folder() } else { configured };
+                // An explicit path is a one-off folder (a test album): clear it and remove the
+                // folder itself. No path means the shared base, which must stay in place.
+                let remove_self = !requested.is_empty();
+                let base = if remove_self {
+                    requested
+                } else if configured.is_empty() {
+                    self.ugreen.folder()
+                } else {
+                    configured
+                };
                 let text = match self.ugreen.connection() {
                     None => "not connected".to_string(),
                     Some(_) if base.is_empty() => "no shared folder configured".to_string(),
@@ -1066,6 +1099,12 @@ impl App {
                                             match client.delete_forever(&path) {
                                                 Ok(()) => out.push(format!("deleted {path}")),
                                                 Err(e) => out.push(format!("FAILED {path}: {e}")),
+                                            }
+                                        }
+                                        if remove_self {
+                                            match client.delete_forever(&base) {
+                                                Ok(()) => out.push(format!("removed folder {base}")),
+                                                Err(e) => out.push(format!("FAILED remove folder {base}: {e}")),
                                             }
                                         }
                                         if out.is_empty() { "already empty".to_string() } else { out.join("\n") }
@@ -1127,6 +1166,10 @@ impl App {
                         self.inner.toast_error(ctx, e.to_string());
                     }
                 },
+                Err(e) if e == lightcraft_engine::destinations::PAUSED => {
+                    // The album was paused: the ledger already says Paused, and this is not a
+                    // failure, so no error is recorded and no toast is shown.
+                }
                 Err(e) => {
                     self.inner.session.destination_fail(lightcraft_catalog::AlbumId(outcome.album), e.clone());
                     self.inner.toast_error(ctx, format!("{}: {e}", job.name));
@@ -1161,7 +1204,7 @@ impl App {
                     let stale = dot == Some(lightcraft_catalog::destination::SyncDot::Orange)
                         || (dot == Some(lightcraft_catalog::destination::SyncDot::Grey) && !record.ledger.started);
                     let retryable = record.ledger.error.as_deref().is_none_or(lightcraft_engine::destinations::retryable_error);
-                    if stale && retryable && !record.ledger.conflict {
+                    if stale && retryable && !record.ledger.conflict && !record.ledger.paused {
                         candidate = Some(record.album);
                         if Some(record.album) == current {
                             break;
@@ -1291,6 +1334,24 @@ impl eframe::App for App {
                 self.inner.toast_error(ctx, "An import is already in progress. Cancel it or wait before adding photos.");
             } else {
                 self.request(ctx, json!({"op":"open", "recursive":self.recursive, "album":album}));
+            }
+        }
+        // Sync Now / Resume sync from an album's destination menu: start our background job.
+        if let Some(album) = self.inner.ui.request_sync.take() {
+            match self.resume_album(album) {
+                Ok(()) => {
+                    let name = self
+                        .inner
+                        .session
+                        .catalog
+                        .album(lightcraft_catalog::AlbumId(album))
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Album".into());
+                    if self.sync_queue.contains(&album) {
+                        self.inner.toast(ctx, format!("\"{name}\" is queued for sync"));
+                    }
+                }
+                Err(e) => self.inner.toast_error(ctx, e),
             }
         }
         if self.last_save.elapsed() >= Duration::from_secs(1)
@@ -1474,9 +1535,9 @@ impl eframe::App for App {
                     ui.label(format!(
                         "{active} album(s) · {completed} / {total} bytes · ↑ {}{}",
                         speed_text(self.speed),
-                        if paused { " · paused after the current photo" } else { "" }
+                        if paused { " · all syncs paused after the current photo" } else { "" }
                     ));
-                    let pause_button = ui.button(if paused { "Resume sync" } else { "Pause sync" });
+                    let pause_button = ui.button(if paused { "Resume all" } else { "Pause all" });
                     lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenPause", pause_button.rect);
                     if pause_button.clicked() {
                         lightcraft_engine::destinations::set_sync_paused(!paused);
@@ -1498,7 +1559,7 @@ impl eframe::App for App {
         self.inner.ui(ui);
         if sync_ugreen {
             if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
-                match self.sync_album_to_ugreen(id.0) {
+                match self.resume_album(id.0) {
                     Ok(()) => {
                         let active = self.sync_jobs.iter().any(|job| job.album == id.0);
                         let queued = self.sync_queue.contains(&id.0);
@@ -1525,8 +1586,10 @@ impl eframe::App for App {
             } else {
                 let mut albums: Vec<(usize, u64)> = {
                     // Only albums the user already bound: a newly created album stays local until
-                    // they press "Sync to UGREEN" on it.
-                    let bound: std::collections::HashSet<u64> = self.inner.session.destinations.records.iter().map(|r| r.album.0).collect();
+                    // they press "Sync to UGREEN" on it. A paused album is skipped; Resume is the
+                    // only way to restart it.
+                    let bound: std::collections::HashSet<u64> =
+                        self.inner.session.destinations.records.iter().filter(|r| !r.ledger.paused).map(|r| r.album.0).collect();
                     self.inner
                         .session
                         .catalog
@@ -1603,7 +1666,7 @@ impl eframe::App for App {
                     self.start_pending_jobs(ui.ctx());
                 }
                 let paused = lightcraft_engine::destinations::sync_paused();
-                if ui.button(if paused { "Resume sync" } else { "Pause sync" }).clicked() {
+                if ui.button(if paused { "Resume all" } else { "Pause all" }).clicked() {
                     lightcraft_engine::destinations::set_sync_paused(!paused);
                     let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": !paused}));
                     if paused {

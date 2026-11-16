@@ -72,7 +72,8 @@ files is a separate destructive action and is **not** enabled.
 | `destination.configure` | bind an album to `{kind, root, path}`; keeps the UUID and ledger when unchanged |
 | `destination.status` | persisted dot, label, progress, revisions, availability, error |
 | `destination.refresh` | ask the destination whether it is reachable (separate from green) |
-| `destination.sync` | verified copy and manifest commit |
+| `destination.sync` | verified copy and manifest commit (`resume: true` clears a per-album pause) |
+| `destination.pause` | persist a per-album pause/resume (`{id, paused}`); skipped by auto-sync, Sync All and the queue |
 | `destination.release` | gated removal of app-managed copies |
 | `destination.discover` | list album manifests below a root |
 | `destination.addExisting` | restore an album, its edits and photo list from a destination by `albumId` |
@@ -190,10 +191,17 @@ The manifest now requests `android.permission.INTERNET`.
   pool (1–16 workers, default 4) caps concurrent photos across all albums; extra
   albums wait in the queue. Both values persist with the UGREENlink session and
   are in the UGREEN settings.
-- **Pause sync** stops workers before the next photo across every album (the
-  in-flight photo finishes) and releases the wake/Wi-Fi locks; **Resume**
-  reacquires them and continues. The queue and active jobs are in memory, so a
-  process restart starts fresh.
+- **Pause sync** in an album's *Destination* menu stops **that album only**, and the
+  flag is persisted in its ledger, so it stays paused across restarts until the user
+  picks **Resume sync**: automatic sync, **Sync All** and the queue all skip a paused
+  album, and a running job stops before its next photo (releasing that job's hold on
+  the wake/Wi-Fi locks). Resuming clears the flag and starts the sync again. The
+  separate **Pause all** button (sync strip and UGREEN settings) is a session-wide
+  stop for every album; it is in memory only. The queue and active jobs are in
+  memory, so a process restart starts fresh (paused albums excepted).
+- Deleting an album drops its destination binding and pause from
+  `destinations.json`, but never deletes anything on the destination: the remote
+  folder and its manifest stay until the user removes them.
 - The Android destination readback path is capped at 512 MiB per stream (the
   same materialization cap as source reads); a larger video cannot sync yet.
 - An interrupted write leaves a partial object at an immutable path; the next

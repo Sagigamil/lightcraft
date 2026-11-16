@@ -32,11 +32,20 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| s.destination_refresh(p)
         ),
         cmd!(
+            "destination.pause",
+            "Pause Album Sync",
+            [],
+            None,
+            "{id (album), paused?: bool (default true)} → {album, paused, status}; the pause is persisted with the album's ledger, stops a running job before its next photo, and keeps automatic sync, Sync All and the queue off that album until it is resumed",
+            always,
+            |s, p| s.destination_pause(p)
+        ),
+        cmd!(
             "destination.sync",
             "Sync Album to Destination",
             [],
             None,
-            "{id (album)} → {album, albumId, revision, commit, files, bytes, dot, label}; copies and verifies every original and edit document, then publishes the manifest commit",
+            "{id (album), resume?: bool (clear a per-album pause first)} → {album, albumId, revision, commit, files, bytes, dot, label}; copies and verifies every original and edit document, then publishes the manifest commit",
             always,
             |s, p| s.destination_sync(p)
         ),

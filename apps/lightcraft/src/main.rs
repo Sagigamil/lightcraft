@@ -297,6 +297,8 @@ fn services() -> Services {
         })),
         // the folder dialog above serves an album's Add Photos from Folder… too
         host_folder_import: false,
+        // desktop: Sync Now runs the command synchronously, as before
+        host_sync: false,
         open_with: Some(Box::new(|path: &str, app: &str| {
             // spawned, never waited for: the editor runs alongside
             let app = app.trim();

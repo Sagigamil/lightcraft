@@ -30,6 +30,7 @@ fn permanent_errors_are_not_retried_automatically() {
         "No space left on the destination",
         "unsupported album schema 9",
         "Concurrent manifest revisions; preserve and resolve both versions",
+        PAUSED,
     ] {
         assert!(!retryable_error(message), "{message:?} must wait for the user");
     }
@@ -296,6 +297,78 @@ fn the_ledger_and_binding_survive_reopening_the_library() {
     s.selection = crate::Selection::single(PhotoId(1));
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
     assert_eq!(status(&s, album)["dot"], "orange");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Deleting an album drops its destination binding (but never deletes anything on the
+/// destination), so no orphan record is left for auto-sync to keep examining.
+#[test]
+fn deleting_an_album_forgets_its_destination() {
+    let memory = Memory::default();
+    let album = AlbumId(90_003);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(90_003), "content://source/gone", b"gone")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Gone"})).unwrap();
+    assert!(s.destination_record(album).is_some());
+    s.execute("album.delete", &json!({"id": album.0})).unwrap();
+    assert!(s.destination_record(album).is_none());
+    assert!(s.destination_status(album).is_none());
+}
+
+/// A per-album pause is in `destinations.json`: reopening the library keeps the album stopped
+#[test]
+fn a_pause_survives_reopening_the_library() {
+    let memory = Memory::default();
+    // Unique ids: the paused set is process-wide, and tests run in parallel.
+    let album = AlbumId(90_002);
+    let photo = PhotoId(90_002);
+    let dir = std::env::temp_dir().join(format!("lc-dest-pause-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    s.execute_fn("test.setup", |s| {
+        let path = "content://source/paused";
+        memory.put_source(path, b"paused");
+        let mut p = Photo::new(photo, Source::File { path: path.into() }, "paused.jpg", "JPEG", 8, 8, "2026-11-15");
+        p.file_size = 6;
+        s.commit(
+            "Add",
+            Op::Batch {
+                ops: vec![
+                    Op::AddPhoto { photo: Box::new(p) },
+                    Op::AddAlbum { album: Album::new(album, "Paused") },
+                    Op::SetAlbumPhotos { id: album, photos: vec![photo] },
+                ],
+            },
+        )?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Paused"})).unwrap();
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(status(&s, album)["dot"], "green");
+
+    let paused = s.execute("destination.pause", &json!({"id": album.0})).unwrap();
+    assert_eq!(paused["paused"], true);
+    let stopped = status(&s, album);
+    assert_eq!(stopped["paused"], true, "{stopped}");
+    assert_eq!(stopped["label"], "Paused");
+    assert_eq!(stopped["dot"], "orange", "a pause never shows green");
+
+    // Reopen: the flag comes back from destinations.json and the gate learns it.
+    s.open_library(&dir, false).unwrap();
+    s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    let reopened = status(&s, album);
+    assert_eq!(reopened["paused"], true, "{reopened}");
+    assert_eq!(reopened["label"], "Paused");
+    assert!(album_paused(album.0), "the gate stops this album after a restart");
+
+    // An explicit sync refuses while paused; resuming clears it and syncs.
+    assert!(s.execute("destination.sync", &json!({"id": album.0})).is_err());
+    let resumed = s.execute("destination.sync", &json!({"id": album.0, "resume": true})).unwrap();
+    assert_eq!(resumed["dot"], "green");
+    assert_eq!(status(&s, album)["paused"], false);
+    assert!(!album_paused(album.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

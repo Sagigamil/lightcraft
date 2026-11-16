@@ -803,10 +803,25 @@ fn folder_menu(app: &mut LightcraftApp, resp: &egui::Response, a: &Album) {
             && let Some(status) = app.session.destination_status(a.id)
         {
             ui.menu_button(format!("Destination: {}", status.label), |ui| {
-                if ui.button(crate::i18n::tr("Sync Now")).clicked()
-                    && let Err(e) = app.run("destination.sync", json!({"id": a.id.0}))
-                {
-                    app.toast(ui.ctx(), e);
+                if ui.button(crate::i18n::tr("Sync Now")).clicked() {
+                    if app.services.host_sync {
+                        app.ui.request_sync = Some(a.id.0);
+                    } else if let Err(e) = app.run("destination.sync", json!({"id": a.id.0, "resume": true})) {
+                        app.toast(ui.ctx(), e);
+                    }
+                }
+                let paused = status.paused;
+                if ui.button(crate::i18n::tr(if paused { "Resume sync" } else { "Pause sync" })).clicked() {
+                    if let Err(e) = app.run("destination.pause", json!({"id": a.id.0, "paused": !paused})) {
+                        app.toast(ui.ctx(), e);
+                    } else if paused {
+                        // Resuming continues the sync now; a pause stays until the user does this.
+                        if app.services.host_sync {
+                            app.ui.request_sync = Some(a.id.0);
+                        } else if let Err(e) = app.run("destination.sync", json!({"id": a.id.0, "resume": true})) {
+                            app.toast(ui.ctx(), e);
+                        }
+                    }
                 }
                 if ui.button(crate::i18n::tr("Check Availability")).clicked()
                     && let Err(e) = app.run("destination.refresh", json!({"id": a.id.0}))

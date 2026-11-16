@@ -953,6 +953,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("album.delete", "Delete Album", [], None, "{id}", always, |s, p| {
             let id = album_param(p, "id", "album.delete")?;
             s.commit("Delete Album", Op::RemoveAlbum { id })?;
+            s.forget_destination(id);
             if s.source == LibrarySource::Album(id) {
                 s.source = LibrarySource::All;
             }
