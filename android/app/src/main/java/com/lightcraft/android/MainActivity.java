@@ -41,6 +41,9 @@ public final class MainActivity extends NativeActivity {
     private volatile long openAlbum = -1;
     private volatile String lastExport = "", savePending = "";
     private SharedPreferences prefs;
+    /** The soft keyboard's target; it only claims to be a text editor while Rust says a field has
+     *  focus, so Android does not reopen the keyboard on its own at launch or on resume. */
+    private ImeView imeView;
     private volatile CountDownLatch saveResult;
     private volatile Uri saveUri;
     private static final Set<String> EXTENSIONS = new HashSet<>(Arrays.asList(
@@ -65,9 +68,9 @@ public final class MainActivity extends NativeActivity {
         getWindow().setStatusBarColor(0xff191919);
         getWindow().setNavigationBarColor(0xff191919);
         // the soft keyboard's target (see ImeView): without it, Backspace is often dropped
-        ImeView ime = new ImeView(this);
-        addContentView(ime, new android.view.ViewGroup.LayoutParams(1, 1));
-        ime.requestFocus();
+        imeView = new ImeView(this);
+        addContentView(imeView, new android.view.ViewGroup.LayoutParams(1, 1));
+        imeView.requestFocus();
     }
     @Override protected void onPause() { event("save", ""); super.onPause(); }
     @Override public void onTrimMemory(int level) { super.onTrimMemory(level); event("memory", Integer.toString(level)); }
@@ -514,6 +517,23 @@ public final class MainActivity extends NativeActivity {
                 }
                 case "syncServicePause": {
                     SyncService.setPaused(q.optBoolean("paused", false));
+                    r.put("value", true); break;
+                }
+                // Show the soft keyboard only while an egui text field has focus.
+                case "keyboard": {
+                    boolean visible = q.optBoolean("visible", false);
+                    ImeView.setWanted(visible);
+                    runOnUiThread(() -> {
+                        android.view.inputmethod.InputMethodManager imm =
+                            (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                        if (imm == null || imeView == null) return;
+                        if (visible) {
+                            if (!imeView.hasFocus()) imeView.requestFocus();
+                            imm.showSoftInput(imeView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                        } else {
+                            imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
+                        }
+                    });
                     r.put("value", true); break;
                 }
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;

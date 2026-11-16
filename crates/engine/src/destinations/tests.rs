@@ -428,17 +428,22 @@ fn the_storage_filter_selects_device_and_destination_photos() {
     assert_eq!(sorted(s.visible()), vec![one], "on the device and on the cloud");
 }
 
-/// An album explicitly started during "Pause all" is exempt; clearing the pause (or pausing again)
-/// drops the exemption.
+/// A per-album pause stops that album's job from taking another upload slot, while every other
+/// album keeps uploading ("Pause all" is just this called for every album).
 #[test]
-fn an_explicit_album_can_be_exempt_from_pause_all() {
+fn a_paused_album_stops_taking_upload_slots() {
     let album = 90_015;
-    assert!(!album_allowed_while_paused(album));
-    allow_album_while_paused(album);
-    assert!(album_allowed_while_paused(album));
-    // set_sync_paused clears every exemption (Resume all, or Pause all again)
-    set_sync_paused(false);
-    assert!(!album_allowed_while_paused(album));
+    let other = 90_016;
+    set_album_paused(album, false);
+    set_album_paused(other, false);
+    assert!(acquire_upload_permit(album).is_some());
+    set_album_paused(album, true);
+    assert!(album_paused(album));
+    assert!(!album_paused(other), "pausing one album leaves the others alone");
+    assert!(acquire_upload_permit(album).is_none(), "a paused album starts no new photo");
+    assert!(acquire_upload_permit(other).is_some());
+    set_album_paused(album, false);
+    assert!(acquire_upload_permit(album).is_some(), "Sync/Resume lets it start again");
 }
 
 /// The UI's storage badges: a photo is "on destination" once a sync verified its copy, and "on

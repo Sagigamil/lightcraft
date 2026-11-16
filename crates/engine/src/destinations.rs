@@ -16,31 +16,20 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Shared upload gate: at most `limit` photos are processed at once across every album job, and a
-/// global pause stops workers from starting the next photo (an in-flight photo finishes). Each
+/// Shared upload gate: at most `limit` photos are processed at once across every album job. Each
 /// running job gets a fair share `limit / jobs` so one huge album cannot starve a small one.
 /// `paused_albums` holds the per-album pauses the user set (persisted in `destinations.json`);
 /// a paused album's job stops instead of waiting, so the service and its locks are released.
 struct UploadGate {
     limit: usize,
     in_use: usize,
-    paused: bool,
     jobs: BTreeSet<u64>,
     per_job: BTreeMap<u64, usize>,
     paused_albums: BTreeSet<u64>,
-    /// Albums the user explicitly started while "Pause all" is on: only they may run.
-    allowed_albums: BTreeSet<u64>,
 }
 
-static UPLOAD_GATE: Mutex<UploadGate> = Mutex::new(UploadGate {
-    limit: 4,
-    in_use: 0,
-    paused: false,
-    jobs: BTreeSet::new(),
-    per_job: BTreeMap::new(),
-    paused_albums: BTreeSet::new(),
-    allowed_albums: BTreeSet::new(),
-});
+static UPLOAD_GATE: Mutex<UploadGate> =
+    Mutex::new(UploadGate { limit: 4, in_use: 0, jobs: BTreeSet::new(), per_job: BTreeMap::new(), paused_albums: BTreeSet::new() });
 static UPLOAD_CV: Condvar = Condvar::new();
 
 fn upload_gate() -> std::sync::MutexGuard<'static, UploadGate> {
@@ -55,35 +44,6 @@ pub fn set_upload_workers(workers: usize) {
 
 pub fn upload_workers() -> usize {
     upload_gate().limit
-}
-
-/// Pause or resume starting new photos across every running album. Resuming allows everything
-/// again; pausing (even while "Pause all" is already on) also drops the per-album exemptions, so
-/// pressing **Pause all** stops an album that was started explicitly.
-pub fn set_sync_paused(paused: bool) {
-    let mut gate = upload_gate();
-    gate.paused = paused;
-    gate.allowed_albums.clear();
-    drop(gate);
-    UPLOAD_CV.notify_all();
-}
-
-pub fn sync_paused() -> bool {
-    upload_gate().paused
-}
-
-/// Let this one album run while "Pause all" stays in force (an explicit "Sync to UGREEN"): the
-/// queue, automatic sync and every other album stay paused.
-pub fn allow_album_while_paused(album: u64) {
-    let mut gate = upload_gate();
-    gate.allowed_albums.insert(album);
-    drop(gate);
-    UPLOAD_CV.notify_all();
-}
-
-/// Is this album currently exempt from "Pause all"? (Only meaningful while paused.)
-pub fn album_allowed_while_paused(album: u64) -> bool {
-    upload_gate().allowed_albums.contains(&album)
 }
 
 /// The engine's stop reason for a job whose album the user paused. It is not a failure: the host
@@ -114,15 +74,6 @@ pub fn seed_paused_albums(albums: impl IntoIterator<Item = u64>) {
     gate.paused_albums = albums.into_iter().collect();
     drop(gate);
     UPLOAD_CV.notify_all();
-}
-
-/// Block until the user resumes this album's sync: an album explicitly started during "Pause all"
-/// keeps retrying; everything else waits for Resume all.
-pub fn wait_until_resumed_for(album: u64) {
-    let mut gate = upload_gate();
-    while gate.paused && !gate.allowed_albums.contains(&album) {
-        gate = UPLOAD_CV.wait(gate).unwrap_or_else(|poisoned| poisoned.into_inner());
-    }
 }
 
 /// Photos whose worker is inside the per-photo stage right now (reading, uploading, verifying).
@@ -190,7 +141,7 @@ fn acquire_upload_permit(job: u64) -> Option<UploadPermit> {
         }
         let cap = (gate.limit / gate.jobs.len().max(1)).max(1);
         let used = gate.per_job.get(&job).copied().unwrap_or(0);
-        if (!gate.paused || gate.allowed_albums.contains(&job)) && gate.in_use < gate.limit && used < cap {
+        if gate.in_use < gate.limit && used < cap {
             gate.in_use += 1;
             *gate.per_job.entry(job).or_insert(0) += 1;
             return Some(UploadPermit { job });
@@ -1099,8 +1050,8 @@ impl Session {
     }
 
     /// `destination.pause`: stop (or resume) this album only. The flag lives in the ledger, so the
-    /// album stays paused across restarts until the user resumes it; automatic sync, Sync All and
-    /// the queue skip paused albums, and a running job stops before its next photo.
+    /// album stays paused across restarts until the user resumes it; automatic sync and the queue
+    /// skip paused albums, and a running job stops before its next photo.
     pub fn destination_pause(&mut self, p: &Value) -> Result<Value> {
         let id = album_id_param(p, "destination.pause")?;
         let paused = p.get("paused").and_then(Value::as_bool).unwrap_or(true);

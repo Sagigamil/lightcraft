@@ -18,18 +18,24 @@ import android.view.inputmethod.InputConnection;
  * hardware keyboard's.
  */
 final class ImeView extends View {
+    /** Set by Rust: true only while an egui text field has keyboard focus. */
+    private static volatile boolean wanted;
+
+    static void setWanted(boolean value) { wanted = value; }
+
     ImeView(Context context) {
         super(context);
         setFocusable(true);
         setFocusableInTouchMode(true);
     }
 
-    @Override public boolean onCheckIsTextEditor() { return true; }
+    @Override public boolean onCheckIsTextEditor() { return wanted; }
 
     /** winit shows/hides the keyboard for the decor view; let this view serve it. */
     @Override public boolean checkInputConnectionProxy(View view) { return true; }
 
     @Override public InputConnection onCreateInputConnection(EditorInfo out) {
+        if (!wanted) return null;
         // No suggestions: most keyboards then commit each key instead of composing whole words
         // (the text lives in Rust, the keyboard can't see it). Composing ones still work, see
         // setComposingText. Not a password variation: that would force a Latin layout.

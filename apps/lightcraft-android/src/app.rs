@@ -42,8 +42,25 @@ fn speed_text(bytes_per_sec: f64) -> String {
     }
 }
 
+/// Remaining upload time at the current rate, e.g. `1h 05m`. `None` until the rate is known or
+/// when only verification is left.
+fn eta_text(remaining: u64, bytes_per_sec: f64) -> Option<String> {
+    if remaining == 0 || bytes_per_sec < 1.0 {
+        return None;
+    }
+    let secs = (remaining as f64 / bytes_per_sec).ceil() as u64;
+    Some(match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {:02}s", secs / 60, secs % 60),
+        3600..=86399 => format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60),
+        _ => format!("{}d {}h", secs / 86400, (secs % 86400) / 3600),
+    })
+}
+
 fn size_text(bytes: u64) -> String {
-    if bytes >= 1_000_000 {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
         format!("{:.1} MB", bytes as f64 / 1_000_000.0)
     } else if bytes >= 1_000 {
         format!("{:.0} KB", bytes as f64 / 1_000.0)
@@ -132,12 +149,17 @@ struct App {
     connect_rx: Option<Receiver<Result<super::ugreen::Connect, String>>>,
     /// Album jobs running concurrently; the engine's shared upload gate caps their total workers.
     sync_jobs: Vec<SyncJob>,
-    /// Albums waiting for the sequential "Sync all" pass.
+    /// Albums waiting for a free job slot.
     sync_queue: VecDeque<u64>,
     /// Upload-rate sample: bytes at `speed_at`, smoothed bytes/second.
     speed_bytes: u64,
     speed_at: Instant,
     speed: f64,
+    /// When the current batch of sync jobs started; the ETA uses the average progress since then,
+    /// so it also advances while a photo is being verified (the readback download).
+    sync_started: Instant,
+    /// Last soft-keyboard state sent to Android; `None` forces one sync on the first frame.
+    ime_wanted: Option<bool>,
     /// Last catalog revision seen by the auto-sync debounce.
     auto_rev: u64,
     /// When the idle debounce expires; `None` means nothing to sync.
@@ -494,6 +516,8 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 speed_bytes: 0,
                 speed_at: Instant::now(),
                 speed: 0.0,
+                sync_started: Instant::now(),
+                ime_wanted: None,
                 auto_rev: 0,
                 auto_at: None,
                 destination_pick: None,
@@ -671,23 +695,30 @@ impl App {
         }
     }
 
-    /// An explicit sync request (Sync Now, Resume, Sync to UGREEN) clears a per-album pause and
-    /// starts the job. Automatic sync, Sync All and the queue skip a paused album instead, so the
-    /// pause survives until the user does this.
+    /// An explicit sync request (Sync Now, Sync to UGREEN) clears that album's pause and starts its
+    /// job. Automatic sync and the queue skip a paused album instead, so the pause survives until
+    /// the user presses Sync on that album.
     fn resume_album(&mut self, id: u64) -> Result<(), String> {
-        if lightcraft_engine::destinations::sync_paused() {
-            // "Pause all" stays in force, but this explicit request lets just this album run: the
-            // queue, automatic sync and every other album remain paused. The lock is reacquired
-            // for the job; pressing Pause all again drops the exemption and stops it.
-            lightcraft_engine::destinations::allow_album_while_paused(id);
-            let _ = self.bridge.call(json!({"op": "syncServicePause", "paused": false}));
-        }
-        // The queue may still hold it from the paused period: start it directly instead.
+        // The queue may still hold it from an earlier pause: start it directly instead.
         self.sync_queue.retain(|queued| *queued != id);
         if self.inner.session.destination_record(lightcraft_catalog::AlbumId(id)).is_some_and(|r| r.ledger.paused) {
             self.inner.run("destination.pause", json!({"id": id, "paused": false}))?;
         }
         self.sync_album_to_ugreen(id)
+    }
+
+    /// Pause every album at once: exactly what tapping "Pause sync" on each one does, persisted in
+    /// each ledger. Nothing is resumed globally; an album restarts from its own Sync/Resume.
+    fn pause_all_albums(&mut self) {
+        self.sync_queue.clear();
+        let albums: Vec<u64> = self.inner.session.destinations.records.iter().map(|r| r.album.0).collect();
+        for album in albums {
+            let _ = self.inner.run("destination.pause", json!({"id": album, "paused": true}));
+        }
+        // Release the wake/Wi-Fi locks at once; the in-flight photos finish, then the paused
+        // albums' workers stop and the service closes.
+        let _ = self.bridge.call(json!({"op": "syncServicePause", "paused": true}));
+        let _ = self.bridge.call(json!({"op": "syncServiceUpdate", "title": "Sync paused", "completed": 0, "total": 0, "speed": 0}));
     }
 
     /// Create `<selected shared folder>/<album name>` and sync the album through UGREENlink.
@@ -701,11 +732,8 @@ impl App {
         if self.inner.session.destination_record(lightcraft_catalog::AlbumId(id)).is_some_and(|r| r.ledger.paused) {
             return Ok(());
         }
-        if self.sync_jobs.len() >= capacity
-            || (lightcraft_engine::destinations::sync_paused() && !lightcraft_engine::destinations::album_allowed_while_paused(id))
-        {
-            // No free album slot, or everything is paused and this album was not explicitly
-            // started: queue it instead of losing the request.
+        if self.sync_jobs.len() >= capacity {
+            // No free album slot: queue it instead of losing the request.
             if !self.sync_queue.contains(&id) {
                 self.sync_queue.push_back(id);
                 let name =
@@ -762,6 +790,8 @@ impl App {
         // service only provides lifetime/locks and the notification; the Rust worker does the work.
         let total: u64 = job.photos.iter().map(|p| p.file_size).sum();
         let service_title = format!("Syncing {name}");
+        // A job always needs the wake/Wi-Fi locks, even if "Pause all" released them earlier.
+        let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": false}));
         let _ = self.bridge.call(json!({"op":"syncServiceStart", "title": service_title.clone(), "total": total}));
         let notify_bridge = self.bridge.clone();
         let notify_title = service_title;
@@ -806,17 +836,9 @@ impl App {
                     let rate = sample.rate;
                     drop(sample);
                     if update {
-                        // Pause all keeps saying so: an album that was not explicitly started
-                        // during it is only finishing its in-flight photo, not syncing.
-                        let title =
-                            if lightcraft_engine::destinations::sync_paused() && !lightcraft_engine::destinations::album_allowed_while_paused(id) {
-                                "Sync paused"
-                            } else {
-                                notify_title.as_str()
-                            };
                         let _ = notify_bridge.call(json!({
                             "op": "syncServiceUpdate",
-                            "title": title,
+                            "title": notify_title,
                             "completed": p.completed_bytes,
                             "total": p.total_bytes,
                             "speed": rate
@@ -826,9 +848,10 @@ impl App {
                 let retry_title = notify_title.strip_prefix("Syncing ").map(|name| format!("Retrying {name}")).unwrap_or_else(|| "Retrying".into());
                 let mut attempt = 0u32;
                 let result = loop {
-                    // A pause stops retries too; an album explicitly started during "Pause all"
-                    // keeps retrying, everything else waits for Resume all.
-                    lightcraft_engine::destinations::wait_until_resumed_for(id);
+                    // Pausing this album also stops its retries; pressing Sync again starts a new job.
+                    if lightcraft_engine::destinations::album_paused(id) {
+                        break Err(lightcraft_engine::destinations::PAUSED.to_string());
+                    }
                     worker_progress.retrying.store(0, Ordering::Relaxed);
                     match job.run_with_progress(&io, &report) {
                         Ok(result) => break Ok(result),
@@ -866,16 +889,14 @@ impl App {
             self.speed_bytes = lightcraft_ugreen::upload_bytes();
             self.speed_at = Instant::now();
             self.speed = 0.0;
+            self.sync_started = Instant::now();
         }
         self.ugreen_ui.status = format!("Syncing {} album(s)", self.sync_jobs.len());
         Ok(())
     }
 
-    /// Start queued albums while there is a free album slot and the sync is not paused.
+    /// Start queued albums while there is a free album slot. Paused albums never start.
     fn start_pending_jobs(&mut self, ctx: &egui::Context) {
-        if lightcraft_engine::destinations::sync_paused() {
-            return;
-        }
         let capacity = usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1);
         while self.sync_jobs.len() < capacity {
             let Some(id) = self.sync_queue.pop_front() else { break };
@@ -977,19 +998,15 @@ impl App {
             // Keep painting while a sync runs: the per-photo "uploading" cloud, the strip's rate
             // and the progress all come from worker state.
             ctx.request_repaint_after(Duration::from_millis(250));
-            if lightcraft_engine::destinations::sync_paused() {
-                self.speed = 0.0;
-            } else {
-                let now = Instant::now();
-                let elapsed = now.duration_since(self.speed_at).as_secs_f64();
-                if elapsed >= 1.0 {
-                    let total = lightcraft_ugreen::upload_bytes();
-                    let delta = total.saturating_sub(self.speed_bytes);
-                    let instant = delta as f64 / elapsed;
-                    self.speed = if self.speed <= 0.0 { instant } else { self.speed * 0.4 + instant * 0.6 };
-                    self.speed_bytes = total;
-                    self.speed_at = now;
-                }
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.speed_at).as_secs_f64();
+            if elapsed >= 1.0 {
+                let total = lightcraft_ugreen::upload_bytes();
+                let delta = total.saturating_sub(self.speed_bytes);
+                let instant = delta as f64 / elapsed;
+                self.speed = if self.speed <= 0.0 { instant } else { self.speed * 0.4 + instant * 0.6 };
+                self.speed_bytes = total;
+                self.speed_at = now;
             }
         } else {
             self.speed = 0.0;
@@ -1224,7 +1241,6 @@ impl App {
         // configuration, permission, auth and conflict errors are left for the user.
         if self.ugreen_ui.auto_sync
             && self.sync_jobs.len() < usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1)
-            && !lightcraft_engine::destinations::sync_paused()
             && self.connect_rx.is_none()
             && self.ugreen.is_connected()
             && self.inner.session.interaction.is_none()
@@ -1243,8 +1259,9 @@ impl App {
                 let mut candidate = None;
                 for record in &self.inner.session.destinations.records {
                     let dot = self.inner.session.destination_dot(record.album);
-                    let stale = dot == Some(lightcraft_catalog::destination::SyncDot::Orange)
-                        || (dot == Some(lightcraft_catalog::destination::SyncDot::Grey) && !record.ledger.started);
+                    // Only an album that already had a sync (started) is picked up again. A
+                    // newly bound album stays grey until the user presses Sync on it.
+                    let stale = dot == Some(lightcraft_catalog::destination::SyncDot::Orange);
                     let retryable = record.ledger.error.as_deref().is_none_or(lightcraft_engine::destinations::retryable_error);
                     if stale && retryable && !record.ledger.conflict && !record.ledger.paused {
                         candidate = Some(record.album);
@@ -1357,6 +1374,23 @@ impl App {
             }
         }
     }
+
+    /// Keep Android's soft keyboard tied to egui's real focus. The IME view only claims to be a
+    /// text editor while a field has focus, so the system cannot reopen the keyboard on its own at
+    /// launch or after the app resumes. A tap inside the IME field also brings it back after the
+    /// user dismissed it with Back.
+    fn sync_soft_keyboard(&mut self, ctx: &egui::Context) {
+        let (wanted, ime_rect) = ctx.output(|o| {
+            let ime = o.ime.as_ref();
+            (ime.is_some(), ime.map(|ime| ime.rect))
+        });
+        let tapped_inside = wanted
+            && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| ime_rect.is_some_and(|rect| rect.contains(pos))));
+        if self.ime_wanted != Some(wanted) || tapped_inside {
+            self.ime_wanted = Some(wanted);
+            let _ = self.bridge.call(json!({"op": "keyboard", "visible": wanted}));
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -1443,7 +1477,6 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut sync_ugreen = false;
-        let mut sync_all_ugreen = false;
         egui::Panel::top("android-storage").show(ui, |ui| {
             // NativeActivity may composite the status bar over the surface even
             // when decor fitting is enabled. Reserve its typical inset here so
@@ -1474,11 +1507,6 @@ impl eframe::App for App {
                 lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSettings", settings_button.rect);
                 if settings_button.clicked() {
                     self.ugreen_ui.open = true;
-                }
-                let all_button = ui.button("Sync All to UGREEN");
-                lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSyncAll", all_button.rect);
-                if all_button.clicked() {
-                    sync_all_ugreen = true;
                 }
                 if ui.button("Add Album from Destination").clicked() {
                     self.destination_pick = Some(DestinationPick::Add);
@@ -1525,7 +1553,7 @@ impl eframe::App for App {
                 )
             });
             let retrying = job.is_some_and(|job| job.progress.retrying.load(Ordering::Relaxed) != 0);
-            let label = if live && lightcraft_engine::destinations::sync_paused() {
+            let label = if live && status.paused {
                 "Paused".to_string()
             } else if live && retrying {
                 "Retrying".to_string()
@@ -1567,49 +1595,21 @@ impl eframe::App for App {
                 }
             });
         }
-        // Paused with no running job still shows the strip: that is where Resume all lives.
-        if !self.sync_jobs.is_empty() || lightcraft_engine::destinations::sync_paused() {
-            let paused = lightcraft_engine::destinations::sync_paused();
+        // While a sync runs, offer Pause all: it pauses each album exactly like its own menu item.
+        if !self.sync_jobs.is_empty() {
             let active = self.sync_jobs.len();
             let completed: u64 = self.sync_jobs.iter().map(|job| job.progress.completed.load(Ordering::Relaxed)).sum();
             let total: u64 = self.sync_jobs.iter().map(|job| job.progress.total.load(Ordering::Relaxed)).sum();
+            let eta = eta_text(total.saturating_sub(completed), completed as f64 / self.sync_started.elapsed().as_secs_f64().max(1.0))
+                .map(|eta| format!(" · ~{eta} left"))
+                .unwrap_or_default();
             egui::Panel::top("sync-summary").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "{active} album(s) · {completed} / {total} bytes · ↑ {}{}",
-                        speed_text(self.speed),
-                        if paused { if active > 0 { " · everything else stays paused" } else { " · all syncs paused" } } else { "" }
-                    ));
-                    // With nothing running the button resumes everything; with a job running it
-                    // pauses that job too (and drops its "started during Pause all" exemption).
-                    let resume = paused && active == 0;
-                    let pause_button = ui.button(if resume { "Resume all" } else { "Pause all" });
+                    ui.label(format!("{active} album(s) · {} / {} · ↑ {}{eta}", size_text(completed), size_text(total), speed_text(self.speed)));
+                    let pause_button = ui.button("Pause all");
                     lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenPause", pause_button.rect);
                     if pause_button.clicked() {
-                        if resume {
-                            lightcraft_engine::destinations::set_sync_paused(false);
-                            let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": false}));
-                            let _ = self.bridge.call(json!({
-                                "op": "syncServiceUpdate",
-                                "title": "Syncing",
-                                "completed": completed,
-                                "total": total,
-                                "speed": 0
-                            }));
-                            self.start_pending_jobs(&ctx);
-                        } else {
-                            // set_sync_paused(true) drops the per-album exemptions: an album
-                            // started during the pause stops like every other one.
-                            lightcraft_engine::destinations::set_sync_paused(true);
-                            let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": true}));
-                            let _ = self.bridge.call(json!({
-                                "op": "syncServiceUpdate",
-                                "title": "Sync paused",
-                                "completed": completed,
-                                "total": total,
-                                "speed": 0
-                            }));
-                        }
+                        self.pause_all_albums();
                     }
                 });
             });
@@ -1636,36 +1636,6 @@ impl eframe::App for App {
                 }
             } else {
                 self.inner.toast_error(&ctx, "Open an album first");
-            }
-        }
-        if sync_all_ugreen {
-            if !self.ugreen.is_connected() {
-                self.inner.toast_error(&ctx, "Connect UGREENlink in the UGREEN settings first");
-            } else {
-                // Sync All is an explicit request: it ends a session-wide "Pause all" as well.
-                if lightcraft_engine::destinations::sync_paused() {
-                    lightcraft_engine::destinations::set_sync_paused(false);
-                    let _ = self.bridge.call(json!({"op": "syncServicePause", "paused": false}));
-                }
-                let mut albums: Vec<(usize, u64)> = {
-                    // Only albums the user already bound: a newly created album stays local until
-                    // they press "Sync to UGREEN" on it. A paused album is skipped; Resume is the
-                    // only way to restart it.
-                    let bound: std::collections::HashSet<u64> =
-                        self.inner.session.destinations.records.iter().filter(|r| !r.ledger.paused).map(|r| r.album.0).collect();
-                    self.inner
-                        .session
-                        .catalog
-                        .albums()
-                        .filter(|a| !a.folder && !a.photos.is_empty() && bound.contains(&a.id.0))
-                        .map(|a| (a.photos.len(), a.id.0))
-                        .collect()
-                };
-                // Small albums first, so a big album does not hold up the whole pass.
-                albums.sort_unstable();
-                self.sync_queue.clear();
-                self.sync_queue.extend(albums.into_iter().map(|(_, id)| id));
-                self.start_pending_jobs(&ctx);
             }
         }
         // UGREENlink settings: only the keepalive session is saved, never the password.
@@ -1728,17 +1698,8 @@ impl eframe::App for App {
                     }
                     self.start_pending_jobs(ui.ctx());
                 }
-                let paused = lightcraft_engine::destinations::sync_paused();
-                let resume = paused && self.sync_jobs.is_empty();
-                if ui.button(if resume { "Resume all" } else { "Pause all" }).clicked() {
-                    if resume {
-                        lightcraft_engine::destinations::set_sync_paused(false);
-                        let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": false}));
-                        self.start_pending_jobs(ui.ctx());
-                    } else {
-                        lightcraft_engine::destinations::set_sync_paused(true);
-                        let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": true}));
-                    }
+                if ui.button("Pause all albums").clicked() {
+                    self.pause_all_albums();
                 }
                 ui.separator();
                 // Proof that a photo was read from the NAS (a cached preview never counts).
@@ -1828,6 +1789,7 @@ impl eframe::App for App {
                 self.destination_albums = albums;
             }
         }
+        self.sync_soft_keyboard(&ctx);
     }
     fn on_exit(&mut self) {
         if let Err(e) = self.save() {

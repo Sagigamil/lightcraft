@@ -81,7 +81,7 @@ files is a separate destructive action and is **not** enabled.
 | `destination.status` | persisted dot, label, progress, revisions, availability, error |
 | `destination.refresh` | ask the destination whether it is reachable (separate from green) |
 | `destination.sync` | verified copy and manifest commit (`resume: true` clears a per-album pause) |
-| `destination.pause` | persist a per-album pause/resume (`{id, paused}`); skipped by auto-sync, Sync All and the queue |
+| `destination.pause` | persist a per-album pause/resume (`{id, paused}`); auto-sync and the queue skip a paused album |
 | `destination.release` | gated removal of app-managed copies |
 | `destination.discover` | list album manifests below a root |
 | `destination.addExisting` | restore an album, its edits and photo list from a destination by `albumId` |
@@ -181,7 +181,8 @@ The manifest now requests `android.permission.INTERNET`.
 - A failed album job is retried in the worker itself, not only in the UI: the first
   retry waits 1 s, then 2 s, 3 s… capped at 30 s, up to 1000 attempts. The counter
   resets whenever the job makes progress, so an overnight sync keeps recovering
-  from disconnects. An active pause also stops the retry wait; resume continues it.
+  from disconnects. A per-album pause also stops the retry loop; pressing Sync on
+  that album starts a fresh job.
   Identity, destination, configuration, authentication, permission, disk-space and
   concurrent-manifest errors are permanent and wait for the user.
 - Requests time out after 15 s to connect, 60 s without a read or write, and 120 s
@@ -210,16 +211,15 @@ The manifest now requests `android.permission.INTERNET`.
   are in the UGREEN settings.
 - **Pause sync** in an album's *Destination* menu stops **that album only**, and the
   flag is persisted in its ledger, so it stays paused across restarts until the user
-  picks **Resume sync**: automatic sync, **Sync All** and the queue all skip a paused
-  album, and a running job stops before its next photo (releasing that job's hold on
-  the wake/Wi-Fi locks). Resuming clears the flag and starts the sync again. The
-  separate **Pause all** button (sync strip and UGREEN settings) is a session-wide
-  stop for every album; it is in memory only. An album's **Sync to UGREEN** (or Sync Now /
-  Resume sync) while **Pause all** is on starts **only that album**: it keeps the session-wide
-  pause for the queue, automatic sync and every other album. The strip then reads **Pause all**
-  again, and pressing it drops that album's exemption and stops it too; **Resume all** (shown when
-  nothing is running) clears the pause and starts the queue. The queue and active jobs are in
-  memory, so a process restart starts fresh (paused albums excepted).
+  presses **Sync** (or **Resume sync**) on that album. Automatic sync and the queue
+  skip a paused album, and a running job stops before its next photo (releasing that
+  job's hold on the wake/Wi-Fi locks). A pause also stops that album's retry loop.
+  A newly added album is not synced until the user presses Sync on it.
+  **Pause all** (sync strip and UGREEN settings) is only a shortcut that calls the
+  same per-album pause for every album. There is **no Sync All** and no session-wide
+  pause: each album is started individually, and resuming one album never resumes
+  another. The queue and active jobs are in memory, so a process restart starts
+  fresh (paused albums stay paused).
 - Deleting an album drops its destination binding and pause from
   `destinations.json`, but never deletes anything on the destination: the remote
   folder and its manifest stay until the user removes them.
