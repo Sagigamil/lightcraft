@@ -339,6 +339,21 @@ fn resyncing_reuses_the_albums_own_verified_copy() {
     assert_eq!(again["revision"], 2);
 }
 
+/// Only the photo a worker is actually processing (not the queued ones) carries the uploading
+/// mark; it is refcounted so two albums can hold it at once.
+#[test]
+fn a_photo_in_the_upload_stage_is_marked_uploading() {
+    let id = PhotoId(90_009);
+    assert!(!photo_uploading(id));
+    let first = begin_photo_upload(id);
+    let second = begin_photo_upload(id);
+    assert!(photo_uploading(id), "two albums can upload the same photo");
+    drop(first);
+    assert!(photo_uploading(id), "still one worker");
+    drop(second);
+    assert!(!photo_uploading(id));
+}
+
 /// The UI's storage badges: a photo is "on destination" once a sync verified its copy, and "on
 /// device" while its own file is present.
 #[test]

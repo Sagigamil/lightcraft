@@ -953,6 +953,9 @@ impl App {
         }
         self.last_poll = Instant::now();
         if !self.sync_jobs.is_empty() {
+            // Keep painting while a sync runs: the per-photo "uploading" cloud, the strip's rate
+            // and the progress all come from worker state.
+            ctx.request_repaint_after(Duration::from_millis(250));
             if lightcraft_engine::destinations::sync_paused() {
                 self.speed = 0.0;
             } else {

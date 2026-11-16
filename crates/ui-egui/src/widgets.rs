@@ -44,13 +44,26 @@ pub fn take_registry(ctx: &egui::Context) -> Vec<(String, Rect)> {
     ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0))
 }
 
+/// The cloud badge's state: no destination copy, a verified one, or this photo is being uploaded
+/// right now (orange).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudMark {
+    #[default]
+    None,
+    Synced,
+    Uploading,
+}
+
 /// Storage badges for a photo, left to right from `at`: a device icon (its own file is on this
-/// device) and a cloud icon (a verified destination copy exists). Both may show together.
-/// `shadow` paints a dark underlay for drawing over a photo. Returns the width used (0 when
-/// neither shows).
-pub fn storage_badges(p: &egui::Painter, at: egui::Pos2, size: f32, color: Color32, device: bool, cloud: bool, shadow: bool) -> f32 {
+/// device) and a cloud icon (a verified destination copy, or orange while it is uploading). Both
+/// may show together. `shadow` paints a dark underlay for drawing over a photo. Returns the width
+/// used (0 when neither shows).
+pub fn storage_badges(p: &egui::Painter, at: egui::Pos2, size: f32, color: Color32, device: bool, cloud: CloudMark, shadow: bool) -> f32 {
     let mut x = at.x;
-    for (on, icon) in [(device, Icon::Device), (cloud, Icon::Cloud)] {
+    let caution = Tokens::get(p.ctx()).caution;
+    for (on, icon, tint) in
+        [(device, Icon::Device, color), (cloud != CloudMark::None, Icon::Cloud, if cloud == CloudMark::Uploading { caution } else { color })]
+    {
         if !on {
             continue;
         }
@@ -58,7 +71,7 @@ pub fn storage_badges(p: &egui::Painter, at: egui::Pos2, size: f32, color: Color
         if shadow {
             paint(p, r.translate(vec2(1.0, 1.0)), icon, Color32::from_black_alpha(160));
         }
-        paint(p, r, icon, color);
+        paint(p, r, icon, tint);
         x += size + 4.0;
     }
     if x > at.x { x - at.x } else { 0.0 }

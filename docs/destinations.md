@@ -161,6 +161,11 @@ The manifest now requests `android.permission.INTERNET`.
   cached in the app's private preview cache (`thumbs/`), never in the user's
   folders. Opening a photo reads the original. An album synced before this change
   has no thumbnails and falls back to the original per tile.
+- The grid and the loupe file name carry a **device icon** while the photo's own
+  file is on this device and a **cloud icon** when a verified destination copy
+  exists (both at once when the file is local and synced). While a sync worker is
+  actually processing a photo (reading, uploading, verifying it — not while it
+  waits in the queue) that photo's cloud is drawn **orange**.
 - UGREENlink uploads are sliced at 1 MiB using the protocol's `begin_size` /
   `current_size` resume fields. The relay closes a single request that grows past
   roughly 1–1.5 MiB from a slow uplink; a 19.6 MB RW2 syncs and verifies in about

@@ -593,7 +593,13 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &spoken));
     let active = state == lightcraft_engine::SelectionState::Active;
     let on_device = app.session.photo_on_device(&photo);
-    let on_cloud = app.session.photo_on_destination(id);
+    let cloud = if lightcraft_engine::destinations::photo_uploading(id) {
+        crate::widgets::CloudMark::Uploading
+    } else if app.session.photo_on_destination(id) {
+        crate::widgets::CloudMark::Synced
+    } else {
+        crate::widgets::CloudMark::None
+    };
     let p = ui.painter();
     let img_rect = if square {
         let base = if selected { t.cell_selected } else { t.cell };
@@ -652,26 +658,18 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         };
         let name_rect = p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, t.font(10.5), t.text_dim);
         // device / cloud badges next to the file name
-        if on_device || on_cloud {
-            crate::widgets::storage_badges(
-                p,
-                pos2(name_rect.right() + 6.0, name_rect.center().y - 6.5),
-                13.0,
-                t.text_dim,
-                on_device,
-                on_cloud,
-                false,
-            );
+        if on_device || cloud != crate::widgets::CloudMark::None {
+            crate::widgets::storage_badges(p, pos2(name_rect.right() + 6.0, name_rect.center().y - 6.5), 13.0, t.text_dim, on_device, cloud, false);
         }
         let fmt = photo.format.clone();
         let g = p.layout_no_wrap(fmt, t.semibold(9.0), t.text_label);
         let br = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 5.0), g.size() + vec2(8.0, 3.0));
         p.rect_filled(br, 2.0, Color32::from_gray(26));
         p.galley(br.min + vec2(4.0, 1.5), g, t.text_label);
-    } else if on_device || on_cloud {
+    } else if on_device || cloud != crate::widgets::CloudMark::None {
         // the justified grid has no file name row: the badges sit at the photo's top-left, over a
         // soft shadow (and the square grid with names off keeps them in its label band)
-        crate::widgets::storage_badges(p, pos2(r.left() + 8.0, r.top() + 6.0), 13.0, Color32::WHITE, on_device, on_cloud, true);
+        crate::widgets::storage_badges(p, pos2(r.left() + 8.0, r.top() + 6.0), 13.0, Color32::WHITE, on_device, cloud, true);
     }
     let show_badges = match app.ui.settings.grid_badges {
         crate::state::GridBadges::Auto => resp.hovered() || selected || photo.rating > 0 || photo.flag != Flag::None || photo.label.is_some(),

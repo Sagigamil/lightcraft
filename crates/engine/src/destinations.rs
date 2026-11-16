@@ -96,6 +96,36 @@ pub fn wait_until_resumed() {
     }
 }
 
+/// Photos whose worker is inside the per-photo stage right now (reading, uploading, verifying).
+/// The UI draws their cloud badge orange. Refcounted: one photo can be in two albums' jobs.
+static UPLOADING: Mutex<BTreeMap<PhotoId, usize>> = Mutex::new(BTreeMap::new());
+
+pub fn photo_uploading(id: PhotoId) -> bool {
+    UPLOADING.lock().map(|m| m.get(&id).is_some_and(|n| *n > 0)).unwrap_or(false)
+}
+
+struct UploadingGuard(PhotoId);
+
+fn begin_photo_upload(id: PhotoId) -> UploadingGuard {
+    if let Ok(mut m) = UPLOADING.lock() {
+        *m.entry(id).or_insert(0) += 1;
+    }
+    UploadingGuard(id)
+}
+
+impl Drop for UploadingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut m) = UPLOADING.lock()
+            && let Some(n) = m.get_mut(&self.0)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
 struct UploadJobGuard(u64);
 
 fn begin_upload_job(job: u64) -> UploadJobGuard {
@@ -574,6 +604,9 @@ impl DestinationJob {
                         let slot = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&index) = queue.get(slot) else { break };
                         let photo = &self.photos[index];
+                        // The UI shows an orange cloud for the photos actually in this stage (not
+                        // the queued ones) while the worker reads, uploads and verifies.
+                        let _uploading = begin_photo_upload(photo.id);
                         let outcome = (|| -> std::result::Result<(BoundPhoto, PortablePhoto), String> {
                             let fingerprint = photo_fingerprint(photo);
                             let old = record.photos.iter().find(|b| b.catalog_id == photo.id).cloned();
