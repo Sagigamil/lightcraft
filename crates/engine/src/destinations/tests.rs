@@ -444,6 +444,28 @@ fn the_storage_filter_selects_device_and_destination_photos() {
     assert_eq!(sorted(s.visible()), vec![one], "on the device and on the cloud");
 }
 
+/// The cloud badge and the storage filter also see a photo a sync uploaded in the run that is
+/// still going: its manifest commit has not landed yet, but the copy is verified on the
+/// destination. The committed index (or removing the album) takes the mark over.
+#[test]
+fn a_photo_uploaded_by_a_running_sync_counts_as_on_the_destination() {
+    let memory = Memory::default();
+    let album = AlbumId(90_040);
+    let photo = PhotoId(90_041);
+    let mut s = session_with_album(&memory, album, &[(photo, "content://source/run", b"run")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Run"})).unwrap();
+    assert!(!s.photo_on_destination(photo));
+    mark_uploaded_in_run(photo);
+    assert!(s.photo_on_destination(photo), "a verified upload counts before the commit");
+    s.filter.on_cloud = true;
+    assert_eq!(s.visible(), &[photo], "the storage filter finds it while the sync runs");
+
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert!(s.photo_on_destination(photo), "the committed index takes over");
+    s.execute("album.delete", &json!({"id": album.0})).unwrap();
+    assert!(!s.photo_on_destination(photo), "deleting the album drops both marks");
+}
+
 /// A per-album pause stops that album's job from taking another upload slot, while every other
 /// album keeps uploading ("Pause all" is just this called for every album).
 #[test]
@@ -494,7 +516,7 @@ fn synced_photos_are_marked_on_destination_and_on_device() {
 fn an_unreadable_original_is_skipped_and_kept_visible() {
     let memory = Memory::default();
     let album = AlbumId(90_010);
-    let (readable, missing) = (PhotoId(90_011), PhotoId(90_012));
+    let (readable, missing) = (PhotoId(90_050), PhotoId(90_051));
     let mut s = session_with_album(
         &memory,
         album,
@@ -506,7 +528,7 @@ fn an_unreadable_original_is_skipped_and_kept_visible() {
 
     let synced = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
     assert_eq!(synced["files"], 1, "{synced}");
-    assert_eq!(synced["skipped"], json!(["90012.jpg"]), "{synced}");
+    assert_eq!(synced["skipped"], json!(["90051.jpg"]), "{synced}");
     assert_eq!(synced["dot"], "green", "the readable photos are verified: {synced}");
     assert!(s.photo_on_destination(readable));
     assert!(!s.photo_on_destination(missing));
@@ -519,8 +541,8 @@ fn an_unreadable_original_is_skipped_and_kept_visible() {
     assert!(s.photo_unreadable(missing));
 
     // A new attempt clears the previous error instead of showing it next to live progress.
-    s.destination_fail(album, "Can't read the original of 90012.jpg");
-    assert_eq!(status(&s, album)["error"], "Can't read the original of 90012.jpg");
+    s.destination_fail(album, "Can't read the original of 90051.jpg");
+    assert_eq!(status(&s, album)["error"], "Can't read the original of 90051.jpg");
     s.destination_start(album);
     assert!(status(&s, album)["error"].is_null(), "starting clears the old failure");
     assert_eq!(status(&s, album)["dot"], "green", "the last verified state still stands");

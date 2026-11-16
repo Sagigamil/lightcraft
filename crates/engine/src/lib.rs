@@ -699,7 +699,9 @@ impl Session {
             key.1.push_str(&format!("|d{}", self.media.availability.generation()));
         }
         if self.filter.on_cloud {
-            key.1.push_str(&format!("|c{}", self.destination_revision));
+            // The committed index plus this run's own uploads (a first sync has no commit yet,
+            // but its photos are on the destination and the cloud filter should find them).
+            key.1.push_str(&format!("|c{}|u{}", self.destination_revision, crate::destinations::uploaded_in_run_generation()));
         }
         if self.visible_key.as_ref() != Some(&key) {
             // "in the last N days" rules count back from the session's clock

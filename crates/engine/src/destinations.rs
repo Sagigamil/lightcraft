@@ -106,6 +106,43 @@ impl Drop for UploadingGuard {
     }
 }
 
+/// Photos a running job has already uploaded and verified, before its manifest commit lands.
+/// The cloud badge and the storage filter answer "on the destination" from the committed record,
+/// so without this a long first sync showed 40/1132 files on the strip and an empty cloud filter
+/// until the album published.
+static UPLOADED_IN_RUN: Mutex<BTreeSet<PhotoId>> = Mutex::new(BTreeSet::new());
+/// Bumped when [`UPLOADED_IN_RUN`] changes, so the filter's view key notices new photos.
+static UPLOADED_IN_RUN_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Did a sync already upload and verify this photo, even though its album has not committed yet?
+pub fn photo_uploaded_in_run(id: PhotoId) -> bool {
+    UPLOADED_IN_RUN.lock().map(|s| s.contains(&id)).unwrap_or(false)
+}
+
+pub fn uploaded_in_run_generation() -> u64 {
+    UPLOADED_IN_RUN_GEN.load(Ordering::Relaxed)
+}
+
+fn mark_uploaded_in_run(id: PhotoId) {
+    if let Ok(mut s) = UPLOADED_IN_RUN.lock()
+        && s.insert(id)
+    {
+        UPLOADED_IN_RUN_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn clear_uploaded_in_run(ids: impl IntoIterator<Item = PhotoId>) {
+    if let Ok(mut s) = UPLOADED_IN_RUN.lock() {
+        let mut changed = false;
+        for id in ids {
+            changed |= s.remove(&id);
+        }
+        if changed {
+            UPLOADED_IN_RUN_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 struct UploadJobGuard(u64);
 
 fn begin_upload_job(job: u64) -> UploadJobGuard {
@@ -567,6 +604,9 @@ impl DestinationJob {
         // photos an earlier run uploaded and verified. Anything missing or the wrong size below is
         // uploaded again instead of being trusted.
         let present = destination_presence(storage.as_mut());
+        // This run's own uploads are not "already uploaded" yet: start from a clean slate for this
+        // album's photos so the badge cannot claim a copy from an interrupted earlier run.
+        clear_uploaded_in_run(self.photos.iter().map(|photo| photo.id));
         let mut manifest = match &head {
             Some(head) => head.manifest.clone(),
             None => {
@@ -664,6 +704,7 @@ impl DestinationJob {
                         });
                         match outcome {
                             Ok(Stage::Synced(bound, portable)) => {
+                                mark_uploaded_in_run(photo.id);
                                 if let Ok(mut list) = finished.lock() {
                                     list.push((index, bound, portable));
                                 }
@@ -865,10 +906,11 @@ impl Session {
         self.destination_io = Some(io);
     }
 
-    /// Does this photo have a verified copy at a destination? (The grid and loupe show a cloud
-    /// badge for it; the copy is only recorded after a sync verified it.)
+    /// Does this photo have a verified copy at a destination? A copy uploaded by a sync that is
+    /// still running counts too (its manifest commit has not landed yet): the grid and the loupe
+    /// show a cloud badge for it and the storage filter finds it.
     pub fn photo_on_destination(&self, id: PhotoId) -> bool {
-        self.destination_photos.contains(&id)
+        self.destination_photos.contains(&id) || photo_uploaded_in_run(id)
     }
 
     /// Did the last sync for one of this photo's albums find no readable original (no local file
@@ -1159,6 +1201,8 @@ impl Session {
                 ops.push(Op::SetFallback { id: bound.catalog_id, source: Some(Source::File { path: uri }) });
             }
         }
+        // The committed bindings now answer for these photos; drop this run's provisional marks.
+        clear_uploaded_in_run(record.photos.iter().map(|bound| bound.catalog_id));
         if !ops.is_empty() {
             self.commit("Sync Album to Destination", Op::Batch { ops })?;
         }
@@ -1214,9 +1258,10 @@ impl Session {
     /// deleted, so `destinations.json` does not keep an orphan record that auto-sync keeps
     /// re-examining. The remote folder is left alone: nothing is deleted from the destination.
     pub fn forget_destination(&mut self, id: AlbumId) {
-        if self.destinations.record(id).is_none() {
+        let Some(record) = self.destinations.record(id) else {
             return;
-        }
+        };
+        clear_uploaded_in_run(record.photos.iter().map(|bound| bound.catalog_id));
         self.destinations.remove(id);
         self.rebuild_destination_photos();
         set_album_paused(id.0, false);
