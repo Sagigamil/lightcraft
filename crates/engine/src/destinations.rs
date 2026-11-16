@@ -204,6 +204,9 @@ pub fn retryable_error(message: &str) -> bool {
         "concurrent manifest revisions",
         "cannot replace an interrupted object",
         "paused by the user",
+        // A photo with no local file and no verified destination copy: retrying cannot help until
+        // the file is restored or the photo is removed from the album.
+        "can't read the original",
     ];
     !PERMANENT.iter().any(|reason| lower.contains(reason))
 }
@@ -484,6 +487,9 @@ pub struct DestinationJob {
     pub name: String,
     pub config: DestinationConfig,
     pub record: DestinationRecord,
+    /// Verified copies of photos from **any** album (photo → URI), so a photo whose local file is
+    /// gone and whose single `Photo.fallback` is stale can still be read from the destination.
+    pub copies: BTreeMap<PhotoId, String>,
     pub photos: Vec<Photo>,
     pub now: String,
 }
@@ -631,7 +637,7 @@ impl DestinationJob {
                                 total_files,
                                 stage: 4,
                             });
-                            let bytes = read_photo_bytes(io, photo, &record)?;
+                            let bytes = read_photo_bytes(io, photo, &record, &self.copies)?;
                             progress(DestinationProgress {
                                 completed_bytes: completed.load(Ordering::Relaxed),
                                 total_bytes,
@@ -1128,7 +1134,31 @@ impl Session {
         let photos: Vec<Photo> =
             self.catalog.album_photos(id).into_iter().filter_map(|photo| self.catalog.photo(photo).map(|p| (**p).clone())).collect();
         let album_id = if record.album_id.is_empty() { destination::new_id() } else { record.album_id.clone() };
-        Ok(DestinationJob { album: id, album_id, name: album.name.clone(), config: record.config.clone(), record, photos, now: (self.clock)() })
+        // Every album's verified copies, so a deleted local file can be read from any album that
+        // still holds it (the content hash makes them interchangeable).
+        let mut copies = BTreeMap::new();
+        if let Some(io) = &self.destination_io {
+            for r in &self.destinations.records {
+                for b in &r.photos {
+                    if b.original_path.is_empty() || copies.contains_key(&b.catalog_id) {
+                        continue;
+                    }
+                    if let Ok(uri) = io.uri_for(r.config.kind, &r.config.root, &r.config.path, &b.original_path) {
+                        copies.insert(b.catalog_id, uri);
+                    }
+                }
+            }
+        }
+        Ok(DestinationJob {
+            album: id,
+            album_id,
+            name: album.name.clone(),
+            config: record.config.clone(),
+            record,
+            copies,
+            photos,
+            now: (self.clock)(),
+        })
     }
 
     /// Apply a worker's verified result. An edit made while the worker ran leaves the album
@@ -1400,7 +1430,12 @@ fn destination_available(io: &Arc<dyn DestinationIo>, config: &DestinationConfig
 }
 
 /// Read the photo's original from its source, else from its verified destination fallback.
-fn read_photo_bytes(io: &Arc<dyn DestinationIo>, photo: &Photo, record: &DestinationRecord) -> std::result::Result<Vec<u8>, String> {
+fn read_photo_bytes(
+    io: &Arc<dyn DestinationIo>,
+    photo: &Photo,
+    record: &DestinationRecord,
+    copies: &BTreeMap<PhotoId, String>,
+) -> std::result::Result<Vec<u8>, String> {
     if let Source::File { path } = &photo.source
         && let Ok(bytes) = io.read_source(path)
     {
@@ -1411,6 +1446,12 @@ fn read_photo_bytes(io: &Arc<dyn DestinationIo>, photo: &Photo, record: &Destina
     if let Some(bound) = record.photos.iter().find(|b| b.catalog_id == photo.id)
         && let Ok(uri) = io.uri_for(record.config.kind, &record.config.root, &record.config.path, &bound.original_path)
         && let Ok(bytes) = io.read_source(&uri)
+    {
+        return Ok(bytes);
+    }
+    // Any other album's verified copy (the same original, content-addressed).
+    if let Some(uri) = copies.get(&photo.id)
+        && let Ok(bytes) = io.read_source(uri)
     {
         return Ok(bytes);
     }

@@ -30,6 +30,7 @@ fn permanent_errors_are_not_retried_automatically() {
         "No space left on the destination",
         "unsupported album schema 9",
         "Concurrent manifest revisions; preserve and resolve both versions",
+        "Can't read the original of P1130518.RW2",
         PAUSED,
     ] {
         assert!(!retryable_error(message), "{message:?} must wait for the user");
@@ -316,6 +317,38 @@ fn a_synced_photo_carries_a_small_unedited_image() {
     assert!(path.ends_with(".jpg"), "{path}");
     let decoded = lightcraft_preview::decode_jpeg(thumb).expect("a readable small JPEG");
     assert!(decoded.width.max(decoded.height) <= 512);
+}
+
+/// A photo can be in several albums: a job carries the verified copies of every album, so a photo
+/// whose local file is gone (and whose single fallback is stale) can still be read.
+#[test]
+fn a_job_reads_a_copy_verified_by_another_album() {
+    let memory = Memory::default();
+    let a = AlbumId(90_010);
+    let photo = PhotoId(90_010);
+    let mut s = session_with_album(&memory, a, &[(photo, "content://source/shared", b"shared")]);
+    let b = AlbumId(s.execute("album.create", &json!({"name": "B"})).unwrap()["id"].as_u64().unwrap());
+    s.execute_fn("test.b", |s| {
+        s.commit("Add to B", Op::SetAlbumPhotos { id: b, photos: vec![photo] })?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    s.execute("destination.configure", &json!({"id": a.0, "root": "tree", "path": "A"})).unwrap();
+    s.execute("destination.sync", &json!({"id": a.0})).unwrap();
+    // The local original is gone and the single fallback is stale: only A's copy can be read.
+    memory.sources.lock().unwrap().remove("content://source/shared");
+    s.execute_fn("test.stale", |s| {
+        s.commit("stale fallback", Op::SetFallback { id: photo, source: Some(Source::File { path: "mem://stale/gone".into() }) })?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    s.execute("destination.configure", &json!({"id": b.0, "root": "tree", "path": "B"})).unwrap();
+    let job = s.destination_job(b).unwrap();
+    assert!(job.copies[&photo].starts_with("mem://tree/A/originals/"), "{:?}", job.copies);
+    let io: Arc<dyn DestinationIo> = Arc::new(MemoryIo { memory: memory.clone() });
+    let current = s.catalog.photo(photo).unwrap().clone();
+    let bytes = read_photo_bytes(&io, &current, &job.record, &job.copies).unwrap();
+    assert_eq!(bytes, b"shared");
 }
 
 /// Re-syncing a photo whose local file is gone (and whose single `Photo.fallback` was overwritten
