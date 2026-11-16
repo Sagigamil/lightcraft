@@ -664,17 +664,23 @@ impl App {
             folder = self.ugreen.folder();
         }
         let name = self.inner.session.catalog.album(lightcraft_catalog::AlbumId(id)).map(|a| a.name.clone()).ok_or("No such album")?;
-        // One shared base folder for every album; the album name is the subfolder. Without a base
-        // (older binding) keep the album's stored absolute path.
-        let path = if folder.is_empty() {
-            self.inner
-                .session
-                .destination_record(lightcraft_catalog::AlbumId(id))
-                .map(|record| record.config.path.clone())
-                .filter(|path| !path.is_empty())
-                .ok_or("Choose the shared destination folder in UGREEN settings")?
+        let record_path = self
+            .inner
+            .session
+            .destination_record(lightcraft_catalog::AlbumId(id))
+            .map(|record| record.config.path.clone())
+            .filter(|path| !path.is_empty());
+        // One base folder for every album, and the current album name is the subfolder. When the
+        // base is not saved yet, derive it from the existing record's parent so a renamed album
+        // gets a fresh folder instead of reusing (and colliding with) the old album's identity.
+        let base = if !folder.is_empty() {
+            self.ugreen.resolve_folder(&folder)?
         } else {
-            let base = self.ugreen.resolve_folder(&folder)?;
+            record_path.as_deref().and_then(|path| path.rsplit_once('/')).map(|(parent, _)| parent.to_string()).unwrap_or_default()
+        };
+        let path = if base.is_empty() {
+            record_path.ok_or("Choose the shared destination folder in UGREEN settings")?
+        } else {
             self.ugreen_ui.folder = base.clone();
             self.ugreen.set_folder(&base);
             if self.ugreen.is_connected() {

@@ -451,6 +451,26 @@ impl Client {
     }
 
     pub fn download_limited(&self, path: &str, max: u64) -> Result<Vec<u8>, Error> {
+        let mut last = None;
+        for attempt in 0..4u32 {
+            match self.download_once(path, max) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => {
+                    // The relay occasionally closes a large read without a TLS close_notify;
+                    // a fresh token + connection usually succeeds.
+                    let retry = matches!(&e, Error::Other(_) | Error::Http(_));
+                    last = Some(e);
+                    if !retry || attempt == 3 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis((750u64 << attempt).min(4000)));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::Other("download failed".into())))
+    }
+
+    fn download_once(&self, path: &str, max: u64) -> Result<Vec<u8>, Error> {
         let body = serde_json::to_vec(&json!({ "paths": [path], "type": 4, "intranet_share_id": 0 }))?;
         let _ = self.api::<Value>("POST", "/ugreen/v1/filemgr/detectionPermissions", None, true, Some(&body), &json_headers());
         let mut request = self
@@ -718,6 +738,53 @@ mod tests {
         assert!(seen[1].starts_with("POST /ugreen/v1/verify/login "));
         assert!(seen[2].starts_with("GET /ugreen/v1/verify/is_login "));
         assert!(seen[3].starts_with("POST /ugreen/v2/filemgr/getDirFileListV2 "));
+    }
+
+    #[test]
+    fn a_closed_download_is_retried() {
+        let mut rng = OsRng;
+        let private = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let public = rsa::RsaPublicKey::from(&private);
+        let pem = public.to_public_key_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+        let key = STANDARD.encode(pem.as_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let payload = b"hello retry";
+            let mut file_attempts = 0;
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while find(&head, b"\r\n").is_none() {
+                    let n = socket.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+                let (content_type, body, partial) = if line.contains("getDownloadToken") {
+                    ("application/json", r#"{"code":200,"data":{"dl_url":"/file"}}"#.to_string(), false)
+                } else if line.starts_with("GET /file") {
+                    file_attempts += 1;
+                    ("application/octet-stream", String::from_utf8_lossy(payload).into_owned(), file_attempts == 1)
+                } else {
+                    ("application/json", r#"{"code":200,"data":{}}"#.to_string(), false)
+                };
+                let response =
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.write_all(if partial { &body.as_bytes()[..body.len() / 2] } else { body.as_bytes() });
+                let _ = socket.flush();
+            }
+            file_attempts
+        });
+        let session = Session { token: "t".into(), token_id: "tid".into(), uid: 1, public_key: key, keepalive: true };
+        let mut client = Client::new(&format!("http://127.0.0.1:{}", address.port())).unwrap();
+        client.restore(session);
+        assert_eq!(client.download("/Photos/a.jpg").unwrap(), b"hello retry");
+        assert_eq!(server.join().unwrap(), 2);
     }
 
     #[test]

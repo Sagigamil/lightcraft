@@ -157,6 +157,11 @@ The manifest now requests `android.permission.INTERNET`.
 - The Android sync strip shows a live upload rate (`↑ MB/s`) next to the progress
   bar. It measures successful 1 MiB slices, so it falls to 0 while the readback
   SHA-256 verification is downloading the files.
+- The relay occasionally closes a large verification download without a TLS
+  `close_notify`; each download is retried with a fresh token and connection.
+- An album's folder is always derived from the shared base and its **current**
+  name. A renamed or recreated album gets its own folder instead of reusing the
+  old album's `album.json` (which would fail the identity check).
 - A running sync owns an Android `dataSync` foreground service with a partial wake
   lock and a high-performance Wi-Fi lock, plus an ongoing notification with the
   album, progress and upload rate. The sync therefore continues with the screen
