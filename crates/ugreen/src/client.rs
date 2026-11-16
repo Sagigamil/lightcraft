@@ -156,9 +156,12 @@ impl Client {
         // reset by the UGREENlink relay above a few hundred KiB.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .timeout_per_read(Some(Duration::from_secs(300)))
-            .timeout_per_write(Some(Duration::from_secs(300)))
+            // A dead relay or ISP path can hold a TCP connection open without ever answering. Keep
+            // request timeouts short enough that the worker's retry loop takes over in about a
+            // minute instead of hanging for ten: an overnight sync must survive a dropped link.
+            .timeout_global(Some(Duration::from_secs(120)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .timeout_per_write(Some(Duration::from_secs(60)))
             .http_status_as_error(false)
             // One request per connection: a relay can close an idle keep-alive socket between
             // calls, and a POST cannot be retried safely.
@@ -706,16 +709,33 @@ mod tests {
     use rsa::pkcs8::EncodePublicKey;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     /// A tiny local UGOS stand-in: the RSA query, login, session check and one directory listing.
-    fn serve(key: &str) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    ///
+    /// It accepts until the test sets `done`, not a fixed number of connections: the client may
+    /// open an extra connection (a retry, a reconnect), and a fixed count then resets the next
+    /// request and fails the test spuriously.
+    fn serve(key: &str) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let key = key.to_string();
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..4 {
-                let (mut socket, _) = listener.accept().unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("mock accept: {e}"),
+                };
+                socket.set_nonblocking(false).unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request = Vec::new();
                 let mut buf = [0u8; 8192];
@@ -766,7 +786,7 @@ mod tests {
             }
             seen
         });
-        (format!("http://127.0.0.1:{}", address.port()), handle)
+        (format!("http://127.0.0.1:{}", address.port()), done, handle)
     }
 
     fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -780,7 +800,7 @@ mod tests {
         let public = rsa::RsaPublicKey::from(&private);
         let pem = public.to_public_key_pem(rsa::pkcs8::LineEnding::LF).unwrap();
         let key = STANDARD.encode(pem.as_bytes());
-        let (url, server) = serve(&key);
+        let (url, done, server) = serve(&key);
         let mut client = Client::new(&url).unwrap();
         match client.login("probe", "secret", true).unwrap() {
             Login::Success(session) => {
@@ -792,6 +812,7 @@ mod tests {
         let entries = client.list_dir("/", 3).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!((entries[0].name.as_str(), entries[0].is_dir), ("Keep", true));
+        done.store(true, Ordering::SeqCst);
         let seen = server.join().unwrap();
         assert_eq!(seen.len(), 4);
         assert!(seen[0].starts_with("POST /ugreen/v1/verify/check "));

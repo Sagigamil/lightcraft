@@ -78,6 +78,7 @@ struct SyncProgress {
     files: AtomicU64,
     total_files: AtomicU64,
     stage: AtomicU64,
+    retrying: AtomicU64,
 }
 
 struct SyncJob {
@@ -733,7 +734,7 @@ impl App {
             .name("ugreen-sync".into())
             .spawn(move || {
                 let service_stop = notify_bridge.clone();
-                let result = job.run_with_progress(&io, &|p| {
+                let report = |p: lightcraft_engine::destinations::DestinationProgress| {
                     worker_progress.completed.store(p.completed_bytes, Ordering::Relaxed);
                     worker_progress.total.store(p.total_bytes, Ordering::Relaxed);
                     worker_progress.files.store(p.files, Ordering::Relaxed);
@@ -743,14 +744,25 @@ impl App {
                     let Ok(mut sample) = notify_sample.lock() else { return };
                     let now = Instant::now();
                     let uploaded = lightcraft_ugreen::upload_bytes();
-                    let elapsed = sample.at.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
-                    let mut update = sample.at.is_none();
-                    if elapsed >= 1.0 {
-                        let instant = uploaded.saturating_sub(sample.bytes) as f64 / elapsed;
-                        sample.rate = if sample.rate <= 0.0 { instant } else { sample.rate * 0.4 + instant * 0.6 };
-                        sample.bytes = uploaded;
-                        sample.at = Some(now);
-                        update = true;
+                    let mut update = false;
+                    match sample.at {
+                        // The first report only establishes the baseline; without setting it here
+                        // `elapsed` stays 0 forever and the rate never leaves 0 KB/s.
+                        None => {
+                            sample.bytes = uploaded;
+                            sample.at = Some(now);
+                            update = true;
+                        }
+                        Some(at) => {
+                            let elapsed = now.duration_since(at).as_secs_f64();
+                            if elapsed >= 1.0 {
+                                let instant = uploaded.saturating_sub(sample.bytes) as f64 / elapsed;
+                                sample.rate = if sample.rate <= 0.0 { instant } else { sample.rate * 0.4 + instant * 0.6 };
+                                sample.bytes = uploaded;
+                                sample.at = Some(now);
+                                update = true;
+                            }
+                        }
                     }
                     let rate = sample.rate;
                     drop(sample);
@@ -763,7 +775,37 @@ impl App {
                             "speed": rate
                         }));
                     }
-                });
+                };
+                let retry_title = notify_title.strip_prefix("Syncing ").map(|name| format!("Retrying {name}")).unwrap_or_else(|| "Retrying".into());
+                let mut attempt = 0u32;
+                let result = loop {
+                    // A pause stops retries too; an active job resumes here.
+                    lightcraft_engine::destinations::wait_until_resumed();
+                    worker_progress.retrying.store(0, Ordering::Relaxed);
+                    match job.run_with_progress(&io, &report) {
+                        Ok(result) => break Ok(result),
+                        Err(e) => {
+                            // The engine's progress counters start at 0 for every attempt, so any
+                            // completed byte means this attempt got past a cold start: keep the
+                            // next retry at the 1 s delay instead of backing off to 30 s.
+                            let completed = worker_progress.completed.load(Ordering::Relaxed);
+                            attempt = if completed == 0 { attempt.saturating_add(1) } else { 1 };
+                            if !lightcraft_engine::destinations::retryable_error(&e) || attempt > 1000 {
+                                break Err(e);
+                            }
+                            worker_progress.retrying.store(1, Ordering::Relaxed);
+                            let _ = notify_bridge.call(json!({
+                                "op": "syncServiceUpdate",
+                                "title": retry_title.clone(),
+                                "completed": completed,
+                                "total": worker_progress.total.load(Ordering::Relaxed),
+                                "speed": 0
+                            }));
+                            // First retry after 1s, then 2s, 3s... capped at 30s.
+                            std::thread::sleep(Duration::from_secs((attempt as u64).min(30)));
+                        }
+                    }
+                };
                 let _ = service_stop.call(json!({"op":"syncServiceStop"}));
                 let _ = tx.send(SyncOutcome { album: id, result });
             })
@@ -949,6 +991,30 @@ impl App {
                 let _ = std::fs::remove_file(&speed);
                 let _ = std::fs::write(dir.join("speed.txt"), format!("{} bytes/s -> {}", self.speed, speed_text(self.speed)));
             }
+            let jobs_now = dir.join("sync-jobs-now");
+            if jobs_now.exists() {
+                let _ = std::fs::remove_file(&jobs_now);
+                let text = self
+                    .sync_jobs
+                    .iter()
+                    .map(|job| {
+                        format!(
+                            "album={} name={} completed={} total={} files={}/{} stage={} retrying={} queued={:?}",
+                            job.album,
+                            job.name,
+                            job.progress.completed.load(Ordering::Relaxed),
+                            job.progress.total.load(Ordering::Relaxed),
+                            job.progress.files.load(Ordering::Relaxed),
+                            job.progress.total_files.load(Ordering::Relaxed),
+                            job.progress.stage.load(Ordering::Relaxed),
+                            job.progress.retrying.load(Ordering::Relaxed),
+                            self.sync_queue
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let _ = std::fs::write(dir.join("sync-jobs.txt"), text);
+            }
             let download_test = dir.join("download-test");
             if download_test.exists() {
                 let path = std::fs::read_to_string(&download_test).unwrap_or_default().trim().to_string();
@@ -1023,7 +1089,8 @@ impl App {
         }
         self.start_pending_jobs(ctx);
         // Automatic sync: coalesce edits/imports for a few seconds, then sync one stale album.
-        // Offline/error/conflict albums are left for the user, not retried in a loop.
+        // Retryable errors (network, TLS, read/write) are retried automatically; identity,
+        // configuration, permission, auth and conflict errors are left for the user.
         if self.ugreen_ui.auto_sync
             && self.sync_jobs.len() < usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1)
             && !lightcraft_engine::destinations::sync_paused()
@@ -1047,7 +1114,8 @@ impl App {
                     let dot = self.inner.session.destination_dot(record.album);
                     let stale = dot == Some(lightcraft_catalog::destination::SyncDot::Orange)
                         || (dot == Some(lightcraft_catalog::destination::SyncDot::Grey) && !record.ledger.started);
-                    if stale && record.ledger.error.is_none() && !record.ledger.conflict {
+                    let retryable = record.ledger.error.as_deref().is_none_or(lightcraft_engine::destinations::retryable_error);
+                    if stale && retryable && !record.ledger.conflict {
                         candidate = Some(record.album);
                         if Some(record.album) == current {
                             break;
@@ -1307,8 +1375,11 @@ impl eframe::App for App {
                     job.progress.total.load(Ordering::Relaxed),
                 )
             });
+            let retrying = job.is_some_and(|job| job.progress.retrying.load(Ordering::Relaxed) != 0);
             let label = if live && lightcraft_engine::destinations::sync_paused() {
                 "Paused".to_string()
+            } else if live && retrying {
+                "Retrying".to_string()
             } else if live {
                 "Syncing".to_string()
             } else {

@@ -15,6 +15,35 @@ struct Memory {
     uris: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 }
 
+/// The worker retries transport, TLS, read/write and checksum failures with backoff, but stops for
+/// failures only the user can fix (identity, configuration, authentication, permissions, space,
+/// conflicting manifest revisions).
+#[test]
+fn permanent_errors_are_not_retried_automatically() {
+    for message in [
+        "The destination album has a different identity; refusing to overwrite it",
+        "No destination is configured for this album",
+        "Choose the shared destination folder in UGREEN settings",
+        "not logged in",
+        "UGOS API 1003: the account or password was rejected",
+        "permission denied",
+        "No space left on the destination",
+        "unsupported album schema 9",
+        "Concurrent manifest revisions; preserve and resolve both versions",
+    ] {
+        assert!(!retryable_error(message), "{message:?} must wait for the user");
+    }
+    for message in [
+        "Storage: upload: upload pre-upload: io: Peer disconnected",
+        "Storage: read: io: peer closed connection without sending TLS close_notify",
+        "download made no progress after retries",
+        "checksum mismatch for originals/x.jpg",
+        "io: An existing connection was forcibly closed by the remote host. (os error 10054)",
+    ] {
+        assert!(retryable_error(message), "{message:?} must be retried");
+    }
+}
+
 #[test]
 fn stable_photo_ids_are_unique_per_album_and_photo() {
     let a = stable_photo_id("album-a", PhotoId(1));

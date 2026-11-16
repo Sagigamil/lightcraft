@@ -129,8 +129,10 @@ The Android app now has **UGREEN Settings** in its toolbar:
   the same verified sync.
 - **Sync edits automatically** is on by default in UGREEN Settings. After an edit,
   rating, flag, metadata change or import, the app waits 5 seconds of quiet, then
-  syncs the stale album on a worker thread. Albums with an error or conflict are
-  not retried in a loop; the dot stays orange until the user reconnects/retries.
+  syncs the stale album on a worker thread. An album whose last error was
+  retryable (network, TLS, read/write, checksum) is retried automatically;
+  identity, configuration, authentication, permission, disk-space and conflict
+  errors wait for the user and keep the dot orange.
   Metered-network detection is not implemented yet.
 - `Photo.fallback` for those albums is a `ugreen://<alias>/<absolute NAS path>` source;
   the image loader, availability probe, merge and export read it when the SD card is
@@ -143,7 +145,7 @@ The manifest now requests `android.permission.INTERNET`.
 - UGREEN connect and sync run on worker threads. The detached `DestinationJob` copies and
   verifies without touching the session; the UI applies the result and persists the fallback
   ops. A sync already running refuses a second one. Automatic sync uses a 5-second
-  catalog-revision debounce and skips albums whose ledger has an error/conflict.
+  catalog-revision debounce and skips albums whose ledger error is permanent.
 - Thumbnails/previews are not uploaded; the gallery uses the local render cache
   and destination originals. No server-side RAW thumbnail extraction yet.
 - UGREENlink uploads are sliced at 1 MiB using the protocol's `begin_size` /
@@ -153,7 +155,20 @@ The manifest now requests `android.permission.INTERNET`.
 - Different photos upload four at a time; slices within one photo stay ordered. On
   the tablet this measured 0.17 MiB/s with one worker vs 0.44 MiB/s with four.
   Destination photo IDs derive from the album UUID and catalog photo id, so a
-  retry after a failed publish reuses the already-uploaded originals and edits.
+  retry after a failed publish reuses the already-uploaded originals and edits
+  (`write_verified` hashes an existing object instead of re-uploading it).
+- Each running album gets a fair share (`workers / albums`) of the shared upload
+  pool, so a large album cannot starve a small one: a one-photo album finished and
+  verified while a 2.1 GB album kept uploading with two workers.
+- A failed album job is retried in the worker itself, not only in the UI: the first
+  retry waits 1 s, then 2 s, 3 s… capped at 30 s, up to 1000 attempts. The counter
+  resets whenever the job makes progress, so an overnight sync keeps recovering
+  from disconnects. An active pause also stops the retry wait; resume continues it.
+  Identity, destination, configuration, authentication, permission, disk-space and
+  concurrent-manifest errors are permanent and wait for the user.
+- Requests time out after 15 s to connect, 60 s without a read or write, and 120 s
+  per request, so a dead relay path fails into that retry loop in about a minute
+  instead of hanging for ten minutes on a half-open TCP connection.
 - The Android sync strip shows a live upload rate (`↑ MB/s`) next to the progress
   bar. It measures successful 1 MiB slices, so it falls to 0 while the readback
   SHA-256 verification is downloading the files.

@@ -10,21 +10,25 @@
 //! persisted `content://` tree through the ContentResolver, while native builds can use a local
 //! directory. UGREENlink stays unsupported until its authentication, OTP and streaming proof of
 //! concept passes; there is no protocol fallback.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Shared upload gate: at most `limit` photos are processed at once across every album job, and a
-/// global pause stops workers from starting the next photo (an in-flight photo finishes).
+/// global pause stops workers from starting the next photo (an in-flight photo finishes). Each
+/// running job gets a fair share `limit / jobs` so one huge album cannot starve a small one.
 struct UploadGate {
     limit: usize,
     in_use: usize,
     paused: bool,
+    jobs: BTreeSet<u64>,
+    per_job: BTreeMap<u64, usize>,
 }
 
-static UPLOAD_GATE: Mutex<UploadGate> = Mutex::new(UploadGate { limit: 4, in_use: 0, paused: false });
+static UPLOAD_GATE: Mutex<UploadGate> =
+    Mutex::new(UploadGate { limit: 4, in_use: 0, paused: false, jobs: BTreeSet::new(), per_job: BTreeMap::new() });
 static UPLOAD_CV: Condvar = Condvar::new();
 
 fn upload_gate() -> std::sync::MutexGuard<'static, UploadGate> {
@@ -51,14 +55,48 @@ pub fn sync_paused() -> bool {
     upload_gate().paused
 }
 
-struct UploadPermit;
+/// Block until the user resumes a paused sync (used between retry attempts).
+pub fn wait_until_resumed() {
+    let mut gate = upload_gate();
+    while gate.paused {
+        gate = UPLOAD_CV.wait(gate).unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
 
-fn acquire_upload_permit() -> UploadPermit {
+struct UploadJobGuard(u64);
+
+fn begin_upload_job(job: u64) -> UploadJobGuard {
+    let mut gate = upload_gate();
+    gate.jobs.insert(job);
+    gate.per_job.entry(job).or_insert(0);
+    drop(gate);
+    UPLOAD_CV.notify_all();
+    UploadJobGuard(job)
+}
+
+impl Drop for UploadJobGuard {
+    fn drop(&mut self) {
+        let mut gate = upload_gate();
+        gate.jobs.remove(&self.0);
+        gate.per_job.remove(&self.0);
+        drop(gate);
+        UPLOAD_CV.notify_all();
+    }
+}
+
+struct UploadPermit {
+    job: u64,
+}
+
+fn acquire_upload_permit(job: u64) -> UploadPermit {
     let mut gate = upload_gate();
     loop {
-        if !gate.paused && gate.in_use < gate.limit {
+        let cap = (gate.limit / gate.jobs.len().max(1)).max(1);
+        let used = gate.per_job.get(&job).copied().unwrap_or(0);
+        if !gate.paused && gate.in_use < gate.limit && used < cap {
             gate.in_use += 1;
-            return UploadPermit;
+            *gate.per_job.entry(job).or_insert(0) += 1;
+            return UploadPermit { job };
         }
         gate = UPLOAD_CV.wait(gate).unwrap_or_else(|poisoned| poisoned.into_inner());
     }
@@ -68,9 +106,37 @@ impl Drop for UploadPermit {
     fn drop(&mut self) {
         let mut gate = upload_gate();
         gate.in_use = gate.in_use.saturating_sub(1);
+        if let Some(used) = gate.per_job.get_mut(&self.job) {
+            *used = used.saturating_sub(1);
+        }
         drop(gate);
-        UPLOAD_CV.notify_one();
+        UPLOAD_CV.notify_all();
     }
+}
+
+/// Whether an album job error is worth retrying automatically. Configuration, identity,
+/// authentication, permissions and disk-space failures need the user; transport, TLS, read/write
+/// and checksum failures are retried (with backoff) by the worker.
+pub fn retryable_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const PERMANENT: &[&str] = &[
+        "different identity",
+        "no destination",
+        "choose the shared destination",
+        "no such album",
+        "not logged in",
+        "unauthorized",
+        "ugos api 1003",
+        "ugos api 1010",
+        "session expired",
+        "permission denied",
+        "no space",
+        "unsupported album schema",
+        "invalid album identity",
+        "concurrent manifest revisions",
+        "cannot replace an interrupted object",
+    ];
+    !PERMANENT.iter().any(|reason| lower.contains(reason))
 }
 
 use lightcraft_catalog::destination::{self, DestinationKind, DestinationStorage, EditDocument, Ledger, Manifest, PortablePhoto, SyncDot};
@@ -433,6 +499,9 @@ impl DestinationJob {
         let files_done = AtomicU64::new(0);
         let failure: Mutex<Option<String>> = Mutex::new(None);
         let finished: Mutex<Vec<(usize, BoundPhoto, PortablePhoto)>> = Mutex::new(Vec::new());
+        // Register this album so the shared gate reserves a fair share for it, and drop the
+        // registration as soon as the photo stage ends so publishing is not counted as uploading.
+        let job_guard = begin_upload_job(self.album.0);
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| {
@@ -451,7 +520,7 @@ impl DestinationJob {
                         if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
                             break;
                         }
-                        let _permit = acquire_upload_permit();
+                        let _permit = acquire_upload_permit(self.album.0);
                         if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
                             break;
                         }
@@ -574,6 +643,7 @@ impl DestinationJob {
         if let Some(e) = failure.into_inner().unwrap_or(None) {
             return Err(e);
         }
+        drop(job_guard);
         let mut order = finished.into_inner().unwrap_or_default();
         order.sort_by_key(|(index, _, _)| *index);
         let mut bounds = Vec::with_capacity(order.len());
