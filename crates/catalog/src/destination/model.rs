@@ -61,6 +61,21 @@ pub struct PortablePhoto {
     pub edit_path: String,
     pub edit_sha256: String,
 }
+/// The small, unedited image stored beside the originals: `originals/<stem>.<ext>` →
+/// `thumbnails/<stem>.jpg`. It is derived from the original's name (content-addressed), so no
+/// manifest field is needed and editing a photo never changes which thumbnail it uses.
+pub fn thumb_path_for(original_path: &str) -> Option<String> {
+    let (dir, file) = original_path.rsplit_once('/')?;
+    if dir != "originals" {
+        return None;
+    }
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return None;
+    }
+    Some(format!("thumbnails/{stem}.jpg"))
+}
+
 impl PortablePhoto {
     pub fn from_photo(photo: &crate::Photo) -> Self {
         let id = new_id();

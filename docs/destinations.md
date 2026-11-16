@@ -19,12 +19,20 @@ it at storage time; there is **no WebDAV or protocol fallback**.
   commits/<sha256>.json      immutable {parent, manifest} commits
   originals/<photo-uuid>-<hash16>.<ext>
   edits/<photo-uuid>-r<n>.json
+  thumbnails/<photo-uuid>-<hash16>.jpg
 ```
 
 - `albumId` and each photo `id` are UUIDs. The catalog's numeric ids are
   device-local and never leave the device.
 - Files are content-addressed or revisioned and are **never overwritten**. A
   retry reuses an object only after hashing it again.
+- `thumbnails/<stem>.jpg` is the **unedited** small image (long edge 512) for its
+  original. The name is derived from the original's name, so editing a photo
+  never changes or re-uploads it, and no manifest field is needed. The app
+  renders the current develop settings on top of it for grid tiles when the
+  original is not on this device; a missing thumbnail (an older album) falls back
+  to the whole original. Thumbnails are a cache: they are not verified with the
+  album and may be regenerated.
 - Per-photo edit documents contain the real `Photo` representation (develop
   settings, masks, history, ratings, metadata) with the numeric id, source and
   fallback scrubbed.
@@ -147,8 +155,12 @@ The manifest now requests `android.permission.INTERNET`.
   verifies without touching the session; the UI applies the result and persists the fallback
   ops. A sync already running refuses a second one. Automatic sync uses a 5-second
   catalog-revision debounce and skips albums whose ledger error is permanent.
-- Thumbnails/previews are not uploaded; the gallery uses the local render cache
-  and destination originals. No server-side RAW thumbnail extraction yet.
+- Each synced photo also writes a small **unedited** JPEG (`thumbnails/`, long edge 512,
+  ~30-60 KB). When the original is not on this device, the grid reads that image
+  instead of the whole original and renders the current edits on top of it; it is
+  cached in the app's private preview cache (`thumbs/`), never in the user's
+  folders. Opening a photo reads the original. An album synced before this change
+  has no thumbnails and falls back to the original per tile.
 - UGREENlink uploads are sliced at 1 MiB using the protocol's `begin_size` /
   `current_size` resume fields. The relay closes a single request that grows past
   roughly 1–1.5 MiB from a slow uplink; a 19.6 MB RW2 syncs and verifies in about

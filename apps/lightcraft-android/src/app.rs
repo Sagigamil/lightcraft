@@ -1022,6 +1022,14 @@ impl App {
                 let _ = std::fs::remove_file(&speed);
                 let _ = std::fs::write(dir.join("speed.txt"), format!("{} bytes/s -> {}", self.speed, speed_text(self.speed)));
             }
+            let reads_now = dir.join("nas-reads-now");
+            if reads_now.exists() {
+                let _ = std::fs::remove_file(&reads_now);
+                let (reads, bytes) = super::ugreen::read_stats();
+                let last =
+                    super::ugreen::last_read().map(|r| format!("{} {} bytes {:.2}s", r.path, r.bytes, r.seconds)).unwrap_or_else(|| "none".into());
+                let _ = std::fs::write(dir.join("nas-reads.txt"), format!("{reads} reads {bytes} bytes\nlast: {last}"));
+            }
             let jobs_now = dir.join("sync-jobs-now");
             if jobs_now.exists() {
                 let _ = std::fs::remove_file(&jobs_now);

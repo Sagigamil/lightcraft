@@ -350,7 +350,7 @@ impl UgreenStorage {
 
 impl DestinationStorage for UgreenStorage {
     fn prepare(&mut self) -> Result<(), DestError> {
-        for dir in ["originals", "edits"] {
+        for dir in ["originals", "edits", "thumbnails"] {
             let full = self.full(dir);
             if !self.client.exists(&full).map_err(|e| io_at("prepare exists", e))? {
                 self.client.mkdir(&full, true).map_err(|e| io_at("prepare mkdir", e))?;

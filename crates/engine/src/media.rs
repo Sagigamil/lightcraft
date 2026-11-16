@@ -953,7 +953,11 @@ impl crate::Session {
     /// The embedded preview of an unedited raw (path, loader), when the app installed a loader.
     fn embedded_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
         match (read_source(p, &self.media.availability), &self.media.preview_loader) {
-            (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw && crate::import::has_import_look(p) => Some((path.clone(), l.clone())),
+            // A remote original would be downloaded whole just for its embedded JPEG; the grid
+            // uses the small destination image instead and the loupe reads the original once.
+            (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw && crate::import::has_import_look(p) && !path.starts_with("ugreen://") => {
+                Some((path.clone(), l.clone()))
+            }
             _ => None,
         }
     }
@@ -1244,6 +1248,20 @@ mod tests {
         assert_eq!(r.rendered.unwrap().image.data, again.rendered.unwrap().image.data);
         s.media.forget(id);
         assert!(s.media.get_source(id, r.level).is_none());
+    }
+
+    #[test]
+    fn a_destination_thumbnail_is_a_small_readable_jpeg() {
+        let mut img = Rgba8::new(640, 480);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [(i % 640) as u8, 80, 120, 255];
+        }
+        let png = crate::export::encode_image(&img, &crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() })
+            .unwrap();
+        let thumb = crate::files::destination_thumb(&png, 512).expect("a thumbnail");
+        let decoded = lightcraft_preview::decode_jpeg(&thumb).expect("a readable JPEG");
+        assert_eq!(decoded.width.max(decoded.height), 512);
+        assert!(decoded.width.max(decoded.height) < img.width.max(img.height));
     }
 
     #[test]

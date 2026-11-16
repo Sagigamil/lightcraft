@@ -7,13 +7,43 @@ use std::{
 };
 pub type Names = Arc<Mutex<HashMap<String, String>>>;
 
+/// The small unedited image stored for a `ugreen://` original:
+/// `ugreen://<alias>/…/originals/<stem>.<ext>` → `ugreen://<alias>/…/thumbnails/<stem>.jpg`.
+/// The name is derived from the original (which carries its content hash), so an edit never
+/// changes it. `None` for anything that is not a remote original.
+pub fn thumb_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("ugreen://")?;
+    let (dir_path, file) = rest.rsplit_once('/')?;
+    let (album, dir) = dir_path.rsplit_once('/')?;
+    if dir != "originals" {
+        return None;
+    }
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return None;
+    }
+    Some(format!("ugreen://{album}/thumbnails/{stem}.jpg"))
+}
+
 pub fn configure(session: &mut Session, read: ByteReader, names: Names) {
     // Bound simultaneous decode/probe allocations independently of Rayon's thread count.
     let gate = Arc::new(Mutex::new(()));
     let (reader, serial) = (read.clone(), gate.clone());
+    let thumb_edge = lightcraft_engine::media::THUMB_SIZES[lightcraft_engine::media::THUMB_SIZES.len() - 1];
     session.media.file_loader = Some(Arc::new(move |uri, edge| {
         let _lease = serial.lock().map_err(|_| "Source decoder lock failed")?;
-        lightcraft_engine::files::load_vec(reader(uri)?, edge)
+        // Thumbnails of a destination original read the small unedited image the sync wrote
+        // beside it (a few tens of KB) instead of the whole original. An album without one
+        // (older, or a failed generation) falls back to the original.
+        let bytes = if edge <= thumb_edge {
+            match thumb_uri(uri) {
+                Some(thumb) => reader(&thumb).or_else(|_| reader(uri))?,
+                None => reader(uri)?,
+            }
+        } else {
+            reader(uri)?
+        };
+        lightcraft_engine::files::load_vec(bytes, edge)
     }));
     let (reader, serial) = (read.clone(), gate.clone());
     session.media.file_probe = Some(Arc::new(move |uri| {
@@ -38,6 +68,17 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_remote_original_maps_to_its_small_destination_image() {
+        assert_eq!(
+            thumb_uri("ugreen://gamilnas/volume1/LightCraft/Trip/originals/abc-123.RW2"),
+            Some("ugreen://gamilnas/volume1/LightCraft/Trip/thumbnails/abc-123.jpg".into())
+        );
+        assert_eq!(thumb_uri("ugreen://gamilnas/volume1/LightCraft/Trip/edits/abc-r1.json"), None);
+        assert_eq!(thumb_uri("ugreen://gamilnas/volume1/LightCraft/Trip/thumbnails/abc.jpg"), None);
+        assert_eq!(thumb_uri("content://com.android.externalstorage/originals/a.jpg"), None);
+    }
 
     #[test]
     fn uri_photo_edits_render_persist_and_export_without_changing_original() {

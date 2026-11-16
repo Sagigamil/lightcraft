@@ -382,6 +382,20 @@ pub fn embedded_preview_srgb(bytes: &[u8], max_edge: usize) -> Option<lightcraft
     Some(d.to_srgb8().oriented(o))
 }
 
+/// The destination's small, unedited image for `bytes` (used for grid tiles when the original is
+/// not on this device; the app renders the current edits on top of it). Raws use the camera's
+/// embedded preview (no demosaic); other files are decoded at `long_edge`. `None` when the file
+/// has no usable pixels.
+pub fn destination_thumb(bytes: &[u8], long_edge: usize) -> Option<Vec<u8>> {
+    let image = if lightcraft_raw::probe(bytes).is_some() {
+        embedded_preview_srgb(bytes, long_edge).or_else(|| load_embedded_preview(bytes, long_edge).map(|(img, _)| img.to_srgb8()))?
+    } else {
+        let (img, _) = load_vec(bytes.to_vec(), long_edge).ok()?;
+        img.to_srgb8()
+    };
+    lightcraft_preview::encode_jpeg(&image)
+}
+
 /// Filesystem-backed embedded-preview hook (native).
 pub fn fs_preview_loader() -> PreviewLoader {
     Arc::new(|path: &str, max_edge: usize| embedded_preview_srgb(&std::fs::read(path).ok()?, max_edge))

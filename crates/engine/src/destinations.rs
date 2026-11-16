@@ -598,7 +598,7 @@ impl DestinationJob {
                                 total_files,
                                 stage: 4,
                             });
-                            let bytes = read_photo_bytes(io, photo)?;
+                            let bytes = read_photo_bytes(io, photo, &record)?;
                             progress(DestinationProgress {
                                 completed_bytes: completed.load(Ordering::Relaxed),
                                 total_bytes,
@@ -623,6 +623,17 @@ impl DestinationJob {
                                 bound.byte_size = size;
                             }
                             destination::write_verified(storage.as_mut(), &bound.original_path, &bytes).map_err(|e| e.to_string())?;
+                            // The small unedited image for the grid (the app renders the current
+                            // edits on top of it). It is content-addressed by the original, so an
+                            // edit never rewrites or re-uploads it; without it the reader falls
+                            // back to the original.
+                            if let Some(thumb_path) = destination::thumb_path_for(&bound.original_path)
+                                && let Some(thumb) = crate::files::destination_thumb(&bytes, 512)
+                                && let Err(e) = destination::write_verified(storage.as_mut(), &thumb_path, &thumb)
+                            {
+                                // A thumbnail is a cache: never fail an otherwise verified photo.
+                                log::warn!("destination: thumbnail {thumb_path}: {e}");
+                            }
                             progress(DestinationProgress {
                                 completed_bytes: completed.load(Ordering::Relaxed),
                                 total_bytes,
@@ -1331,9 +1342,17 @@ fn destination_available(io: &Arc<dyn DestinationIo>, config: &DestinationConfig
 }
 
 /// Read the photo's original from its source, else from its verified destination fallback.
-fn read_photo_bytes(io: &Arc<dyn DestinationIo>, photo: &Photo) -> std::result::Result<Vec<u8>, String> {
+fn read_photo_bytes(io: &Arc<dyn DestinationIo>, photo: &Photo, record: &DestinationRecord) -> std::result::Result<Vec<u8>, String> {
     if let Source::File { path } = &photo.source
         && let Ok(bytes) = io.read_source(path)
+    {
+        return Ok(bytes);
+    }
+    // The album's own verified copy wins over `Photo.fallback`: a single slot that another album
+    // the photo is in may have overwritten, possibly with a folder that is gone.
+    if let Some(bound) = record.photos.iter().find(|b| b.catalog_id == photo.id)
+        && let Ok(uri) = io.uri_for(record.config.kind, &record.config.root, &record.config.path, &bound.original_path)
+        && let Ok(bytes) = io.read_source(&uri)
     {
         return Ok(bytes);
     }

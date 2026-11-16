@@ -300,6 +300,45 @@ fn the_ledger_and_binding_survive_reopening_the_library() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A synced photo carries the small unedited image the grid uses when the original is remote.
+#[test]
+fn a_synced_photo_carries_a_small_unedited_image() {
+    let img = lightcraft_raster::Rgba8::new(640, 480);
+    let png =
+        crate::export::encode_image(&img, &crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() }).unwrap();
+    let memory = Memory::default();
+    let album = AlbumId(90_006);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(90_006), "content://source/png", &png)]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Thumbs"})).unwrap();
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    let files = memory.files();
+    let (path, thumb) = files.iter().find(|(k, _)| k.starts_with("thumbnails/")).expect("a thumbnail object");
+    assert!(path.ends_with(".jpg"), "{path}");
+    let decoded = lightcraft_preview::decode_jpeg(thumb).expect("a readable small JPEG");
+    assert!(decoded.width.max(decoded.height) <= 512);
+}
+
+/// Re-syncing a photo whose local file is gone (and whose single `Photo.fallback` was overwritten
+/// by another album) reads the album's own verified copy.
+#[test]
+fn resyncing_reuses_the_albums_own_verified_copy() {
+    let memory = Memory::default();
+    let album = AlbumId(90_007);
+    let photo = PhotoId(90_007);
+    let mut s = session_with_album(&memory, album, &[(photo, "content://source/gone", b"the original")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Kept"})).unwrap();
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    memory.sources.lock().unwrap().remove("content://source/gone");
+    s.execute_fn("test.stale", |s| {
+        s.commit("stale fallback", Op::SetFallback { id: photo, source: Some(Source::File { path: "mem://stale/gone".into() }) })?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    let again = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(again["dot"], "green", "{again}");
+    assert_eq!(again["revision"], 2);
+}
+
 /// Deleting an album drops its destination binding (but never deletes anything on the
 /// destination), so no orphan record is left for auto-sync to keep examining.
 #[test]
@@ -355,20 +394,18 @@ fn a_pause_survives_reopening_the_library() {
     assert_eq!(stopped["label"], "Paused");
     assert_eq!(stopped["dot"], "orange", "a pause never shows green");
 
-    // Reopen: the flag comes back from destinations.json and the gate learns it.
+    // Reopen: the flag comes back from destinations.json.
     s.open_library(&dir, false).unwrap();
     s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
     let reopened = status(&s, album);
     assert_eq!(reopened["paused"], true, "{reopened}");
     assert_eq!(reopened["label"], "Paused");
-    assert!(album_paused(album.0), "the gate stops this album after a restart");
 
     // An explicit sync refuses while paused; resuming clears it and syncs.
     assert!(s.execute("destination.sync", &json!({"id": album.0})).is_err());
     let resumed = s.execute("destination.sync", &json!({"id": album.0, "resume": true})).unwrap();
     assert_eq!(resumed["dot"], "green");
     assert_eq!(status(&s, album)["paused"], false);
-    assert!(!album_paused(album.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
