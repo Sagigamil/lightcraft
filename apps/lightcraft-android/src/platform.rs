@@ -54,11 +54,24 @@ impl Bridge {
 
     pub fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
         super::storage::validate_uri(uri)?;
+        // A document deleted behind the app's back can leave the provider's openInputStream
+        // blocking on a dead pipe (the render worker then never finishes). Ask first: a missing
+        // document is an immediate error, so the caller can use the destination copy instead.
+        if !self.exists(uri)? {
+            return Err(format!("{uri}: the file is gone"));
+        }
         let reply = self.call(serde_json::json!({"op":"read", "uri":uri}))?;
         let path = reply.get("path").and_then(|v| v.as_str()).ok_or("Android returned no source file")?;
         let result = std::fs::read(path).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(path);
         result
+    }
+
+    /// Whether a SAF document still exists. A provider that throws (a deleted child) is reported
+    /// as an error, which callers treat like "gone".
+    fn exists(&self, uri: &str) -> Result<bool, String> {
+        let reply = self.call(serde_json::json!({"op":"exists", "uri":uri}))?;
+        Ok(reply.get("exists").and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 }
 

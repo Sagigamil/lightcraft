@@ -547,10 +547,18 @@ impl Client {
         }
         let content_length = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
         let start = out.len() as u64;
+        let expected = content_length.map(|len| start.saturating_add(len));
         let mut reader = response.body_mut().as_reader();
         let mut buffer = [0u8; 64 * 1024];
         let mut interrupted = false;
         loop {
+            // Every declared byte is here: stop without waiting for EOF. The UGREENlink relay
+            // commonly sends the whole body and then closes the TLS connection without a
+            // close_notify; that is not truncation, and treating it as one made a large photo
+            // download restart from zero on every attempt.
+            if expected.is_some_and(|len| out.len() as u64 >= len) {
+                break;
+            }
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -569,8 +577,8 @@ impl Client {
                 }
             }
         }
-        let expected = content_length.map(|len| start.saturating_add(len));
-        let complete = !interrupted && expected.is_none_or(|len| out.len() as u64 == len);
+        // With a declared length, all bytes received means complete even if the close was unclean.
+        let complete = expected.map_or(!interrupted, |len| out.len() as u64 >= len);
         Ok(complete)
     }
 
@@ -874,6 +882,71 @@ mod tests {
         client.restore(session);
         assert_eq!(client.download("/Photos/a.jpg").unwrap(), b"hello retry");
         assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_complete_body_is_accepted_without_waiting_for_eof() {
+        // The relay sends the whole body and may keep the connection open (or close it without a
+        // TLS close_notify). With Content-Length satisfied the download is complete: the client
+        // must not wait for EOF and retry.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while find(&head, b"\r\n").is_none() {
+                    let n = socket.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+                if line.contains("getDownloadToken") {
+                    let body = r#"{"code":200,"data":{"dl_url":"/file"}}"#;
+                    let _ = socket.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                } else if line.starts_with("GET /file") {
+                    let body = b"complete body";
+                    let _ = socket.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes(),
+                    );
+                    let _ = socket.write_all(body);
+                    let _ = socket.flush();
+                    // No EOF for a while: the client must stop at Content-Length.
+                    std::thread::sleep(Duration::from_secs(3));
+                } else {
+                    let body = r#"{"code":200,"data":{}}"#;
+                    let _ = socket.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+                let _ = socket.flush();
+            }
+        });
+        let mut rng = OsRng;
+        let private = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let public = rsa::RsaPublicKey::from(&private);
+        let pem = public.to_public_key_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+        let key = STANDARD.encode(pem.as_bytes());
+        let session = Session { token: "t".into(), token_id: "tid".into(), uid: 1, public_key: key, keepalive: true };
+        let mut client = Client::new(&format!("http://127.0.0.1:{}", address.port())).unwrap();
+        client.restore(session);
+        let started = std::time::Instant::now();
+        assert_eq!(client.download("/Photos/a.jpg").unwrap(), b"complete body");
+        assert!(started.elapsed() < Duration::from_secs(2), "returned without waiting for EOF");
+        server.join().unwrap();
     }
 
     #[test]

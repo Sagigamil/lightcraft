@@ -122,6 +122,10 @@ pub struct Renderer {
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
+    /// The file-availability generation seen at the last poll: a failure is also retried when a
+    /// file appears or disappears (the destination fallback then becomes the source, e.g. after a
+    /// local original was deleted behind the app's back).
+    availability_rev: u64,
     /// Prefetch slot → key of the last job submitted (each runs once).
     prefetched: HashMap<Slot, u64>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
@@ -170,6 +174,7 @@ impl Renderer {
             quick_tried: HashMap::new(),
             failed: HashMap::new(),
             catalog_rev: 0,
+            availability_rev: 0,
             prefetched: HashMap::new(),
             variant_used: HashMap::new(),
             frame: 0,
@@ -207,6 +212,15 @@ impl Renderer {
             }
         }
         self.thumb_inputs.insert(photo.id, (Arc::downgrade(photo), bucket, key, quick));
+    }
+
+    /// A file appeared or went away since the last poll: failed renders are retried, because the
+    /// source to read may have changed (a deleted local original now reads its NAS fallback).
+    fn note_availability(&mut self, generation: u64) {
+        if generation != self.availability_rev {
+            self.availability_rev = generation;
+            self.failed.clear();
+        }
     }
 
     fn request_needed(&self, slot: Slot, key: u64, priority: u32) -> bool {
@@ -346,6 +360,11 @@ impl Renderer {
         self.failed.get(&slot).map(|f| f.1.as_str())
     }
 
+    /// Render failures with their slots (diagnostics: `ui.inspect`).
+    pub fn failures(&self) -> Vec<(String, String)> {
+        self.failed.iter().map(|(slot, (_, error, _))| (format!("{slot:?}"), error.clone())).collect()
+    }
+
     /// The slots with a render pending (diagnostics: `ui.inspect`).
     pub fn pending_slots(&self) -> Vec<String> {
         self.pending.keys().map(|s| format!("{s:?}")).collect()
@@ -428,6 +447,7 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.catalog_rev = session.catalog.revision;
+        self.note_availability(session.media.availability.generation());
         self.frame += 1;
         // wasm: run one job per frame on this thread, timed with the host clock
         #[cfg(target_arch = "wasm32")]
@@ -710,6 +730,14 @@ mod thumbnail_tests {
         assert!(r.thumb_current(&p, 384, 10));
         r.catalog_rev = 1;
         assert!(!r.thumb_current(&p, 384, 10));
+        // A file appearing or disappearing also retries the failed render (a deleted original
+        // that now has to be read from its NAS fallback).
+        r.catalog_rev = 0;
+        r.failed.insert(slot, (77, "no decoder".into(), 0));
+        assert!(r.thumb_current(&p, 384, 10));
+        r.note_availability(3);
+        assert!(!r.thumb_current(&p, 384, 10), "retry after the availability changed");
+        assert!(r.failed.is_empty());
     }
 
     #[derive(Default)]

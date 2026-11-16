@@ -438,9 +438,12 @@ impl MediaCache {
             return r;
         }
         let mut r = self.origin_ref(origin, max_edge);
-        // The destination is a last-resort read: a reachable local original is always preferred.
+        // The destination is a last-resort read: a reachable local original is always preferred,
+        // and the verified destination copy is tried only when reading it fails. This is the case
+        // where the original is not yet *known* to be offline (the existence cache answers from
+        // the background worker), or was deleted behind the app's back.
         if let (SourceRef::File { alternate, .. }, Some(Source::File { path })) = (&mut r, &p.fallback)
-            && origin != &p.source
+            && origin == &p.source
         {
             *alternate = Some((path.clone(), self.file_loader.clone()));
         }
@@ -742,6 +745,36 @@ impl crate::Session {
         self.build_job(id, b, b, false, true, Some(b))
     }
 
+    /// The verified destination copy of `p`, preferring the album being viewed.
+    ///
+    /// `Photo.fallback` is a single slot: when a photo is in several synced albums, the last sync
+    /// wins and deleting (or clearing) that album's folder leaves it dangling. This follows the
+    /// album's live record instead, so reading a photo whose local file is gone uses the copy the
+    /// album the user is looking at actually verified.
+    fn destination_copy_for(&self, p: &Photo) -> Option<Source> {
+        let has = |r: &crate::destinations::DestinationRecord| r.photos.iter().any(|b| b.catalog_id == p.id);
+        let record = match self.source {
+            crate::LibrarySource::Album(id) => self.destination_record(id).filter(|r| has(r)),
+            _ => None,
+        }
+        .or_else(|| self.destinations.records.iter().find(|r| has(r)))?;
+        let bound = record.photos.iter().find(|b| b.catalog_id == p.id)?;
+        let io = self.destination_io.as_ref()?;
+        let uri = io.uri_for(record.config.kind, &record.config.root, &record.config.path, &bound.original_path).ok()?;
+        Some(Source::File { path: uri })
+    }
+
+    /// `p` with its fallback set to the verified destination copy for the album being viewed (see
+    /// [`Self::destination_copy_for`]). Used by every source that reads the photo's pixels, so a
+    /// stale `Photo.fallback` written by another album never wins.
+    fn with_destination_copy(&self, p: &Photo) -> Photo {
+        let mut p = p.clone();
+        if let Some(copy) = self.destination_copy_for(&p) {
+            p.fallback = Some(copy);
+        }
+        p
+    }
+
     fn build_job(
         &mut self,
         id: PhotoId,
@@ -751,7 +784,8 @@ impl crate::Session {
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
-        let p = self.catalog.photo(id)?.clone();
+        let Some(photo) = self.catalog.photo(id) else { return None };
+        let p = self.with_destination_copy(photo);
         let level = SourceLevel::for_size(max_w.max(max_h));
         let origin = read_source(&p, &self.media.availability).clone();
         let source = self.media.source_ref(&p, level);
@@ -927,7 +961,8 @@ impl crate::Session {
     /// Something to show in the loupe right away for `id` (see [`QuickJob`]): its cached view
     /// render, else the embedded preview of an unedited raw, else a cached or fresh thumbnail.
     pub fn quick_view_job(&mut self, id: PhotoId, max_edge: usize, apply_crop: bool) -> Option<QuickJob> {
-        let p = self.catalog.photo(id)?.clone();
+        let photo = self.catalog.photo(id)?;
+        let p = self.with_destination_copy(photo);
         let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
         let cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop))];
@@ -942,7 +977,7 @@ impl crate::Session {
     /// [`QuickSource::Cached`] and `job.key` and is final — else its embedded preview. `None` for
     /// other photos (render them directly).
     pub fn quick_thumb_job(&mut self, job: &RenderJob) -> Option<QuickJob> {
-        let p = self.catalog.photo(job.photo)?.clone();
+        let p = self.with_destination_copy(self.catalog.photo(job.photo)?);
         let (path, l) = self.embedded_of(&p)?;
         let edge = job.request.max_w.max(job.request.max_h);
         Some(QuickJob {
@@ -1011,7 +1046,7 @@ impl crate::Session {
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
-        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let p = self.with_destination_copy(self.catalog.photo(id).ok_or("no such photo")?);
         let r = self.media.source_ref(&p, level).load_source()?;
         let image = r.image.clone();
         self.media.insert_source(id, level, r);
@@ -1154,6 +1189,22 @@ mod tests {
         }));
         let mut p = Photo::new(PhotoId(1), Source::File { path: "content://source/1".into() }, "a.jpg", "JPEG", 8, 8, "2026-11-15");
         p.fallback = Some(Source::File { path: "content://destination/1".into() });
+        let image = s.media.source_ref(&p, SourceLevel::Thumb).load().unwrap();
+        assert_eq!((image.width, image.height), (8, 8));
+    }
+
+    /// A file deleted behind the app's back is not known to be offline yet (the answer comes from
+    /// the background worker): the local read fails and the verified destination copy is used.
+    #[test]
+    fn a_source_deleted_behind_the_app_reads_the_destination_copy() {
+        let mut s = crate::Session::new();
+        s.media.file_loader = Some(Arc::new(|path, _| {
+            if path == "content://destination/2" { Ok((Rgb32f::new(8, 8), SourceInfo::default())) } else { Err(format!("{path}: missing")) }
+        }));
+        // Background availability: nothing is known yet, and the probe never runs in this test.
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        let mut p = Photo::new(PhotoId(2), Source::File { path: "content://source/2".into() }, "b.jpg", "JPEG", 8, 8, "2026-11-15");
+        p.fallback = Some(Source::File { path: "content://destination/2".into() });
         let image = s.media.source_ref(&p, SourceLevel::Thumb).load().unwrap();
         assert_eq!((image.width, image.height), (8, 8));
     }

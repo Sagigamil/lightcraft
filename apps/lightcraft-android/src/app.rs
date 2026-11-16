@@ -42,6 +42,16 @@ fn speed_text(bytes_per_sec: f64) -> String {
     }
 }
 
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// What the next album-destination folder pick is for.
 enum DestinationPick {
     Sync(u64),
@@ -1673,6 +1683,20 @@ impl eframe::App for App {
                         self.start_pending_jobs(ui.ctx());
                     }
                 }
+                ui.separator();
+                // Proof that a photo was read from the NAS (a cached preview never counts).
+                let (reads, bytes) = super::ugreen::read_stats();
+                match super::ugreen::last_read() {
+                    Some(read) => {
+                        let name = read.path.rsplit('/').next().unwrap_or(&read.path);
+                        let rate = if read.seconds > 0.0 { read.bytes as f64 / read.seconds } else { 0.0 };
+                        ui.label(format!("Last photo read from the NAS: {name} · {} · {}", size_text(read.bytes as u64), speed_text(rate)));
+                    }
+                    None => {
+                        ui.label("No photo has been read from the NAS yet this session.");
+                    }
+                }
+                ui.label(format!("Photos read from the NAS this session: {reads} ({} total)", size_text(bytes)));
                 ui.horizontal(|ui| {
                     ui.label("Root type:");
                     ui.selectable_value(&mut root_kind, 3, "Shared");

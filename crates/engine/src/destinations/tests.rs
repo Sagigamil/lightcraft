@@ -372,6 +372,33 @@ fn a_pause_survives_reopening_the_library() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A photo's single `fallback` can point at another album's folder that is now gone (each sync of
+/// an album the photo is in overwrites it). Reading the photo in its album follows the album's
+/// verified record instead.
+#[test]
+fn a_stale_photo_fallback_yields_to_the_viewed_albums_verified_copy() {
+    let memory = Memory::default();
+    let album = AlbumId(90_005);
+    let photo = PhotoId(90_005);
+    let mut s = session_with_album(&memory, album, &[(photo, "content://source/gone", b"gone")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Live"})).unwrap();
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    // The local original is deleted (and another album's folder, which once wrote the fallback,
+    // no longer exists).
+    memory.sources.lock().unwrap().remove("content://source/gone");
+    s.execute_fn("test.stale", |s| {
+        s.commit("stale fallback", Op::SetFallback { id: photo, source: Some(Source::File { path: "mem://stale/gone".into() }) })?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    s.source = crate::LibrarySource::Album(album);
+    let job = s.render_job(photo, 64, 64, false, true).unwrap();
+    match &job.source {
+        crate::media::SourceRef::File { path, .. } => assert!(path.starts_with("mem://tree/Live/"), "{path}"),
+        _ => panic!("a file source expected"),
+    }
+}
+
 /// The native backend writes real files below `root/path` and reads them back byte for byte.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_catalog::destination::{DestinationKind, DestinationStorage, Error as DestError};
@@ -15,6 +16,28 @@ use super::destinations::SafDestinationIo;
 use super::platform::Bridge;
 
 const SESSION_KEY: &str = "ugreen-session";
+
+/// The last photo file read over UGREENlink, so the settings window can show that a photo really
+/// came from the NAS rather than from the preview cache.
+#[derive(Clone, Debug)]
+pub struct LastRead {
+    pub path: String,
+    pub bytes: usize,
+    pub seconds: f64,
+}
+
+static LAST_READ: Mutex<Option<LastRead>> = Mutex::new(None);
+static READS: AtomicU64 = AtomicU64::new(0);
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub fn last_read() -> Option<LastRead> {
+    LAST_READ.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Photos read from the NAS since the app started: (count, bytes).
+pub fn read_stats() -> (u64, u64) {
+    (READS.load(Ordering::Relaxed), READ_BYTES.load(Ordering::Relaxed))
+}
 
 #[derive(Clone)]
 pub struct Connection {
@@ -232,7 +255,15 @@ impl UgreenState {
         if !alias.is_empty() && !same_destination(alias, &connection.alias) {
             return Err("The photo belongs to another UGREENlink destination".into());
         }
-        connection.client.download(&path).map_err(|e| e.to_string())
+        let started = std::time::Instant::now();
+        let bytes = connection.client.download(&path).map_err(|e| e.to_string())?;
+        // Proof of a real NAS read (the settings window shows it), unlike a cached preview.
+        READS.fetch_add(1, Ordering::Relaxed);
+        READ_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if let Ok(mut slot) = LAST_READ.lock() {
+            *slot = Some(LastRead { path, bytes: bytes.len(), seconds: started.elapsed().as_secs_f64() });
+        }
+        Ok(bytes)
     }
 
     pub fn exists_uri(&self, uri: &str) -> bool {
