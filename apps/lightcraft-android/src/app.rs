@@ -949,6 +949,26 @@ impl App {
                 let _ = std::fs::remove_file(&speed);
                 let _ = std::fs::write(dir.join("speed.txt"), format!("{} bytes/s -> {}", self.speed, speed_text(self.speed)));
             }
+            let download_test = dir.join("download-test");
+            if download_test.exists() {
+                let path = std::fs::read_to_string(&download_test).unwrap_or_default().trim().to_string();
+                let _ = std::fs::remove_file(&download_test);
+                if let Some(connection) = self.ugreen.connection() {
+                    let client = connection.client.clone();
+                    let log = dir.join("download-test.txt");
+                    std::thread::Builder::new()
+                        .name("download-test".into())
+                        .spawn(move || {
+                            let started = Instant::now();
+                            let text = match client.download(&path) {
+                                Ok(bytes) => format!("ok {} bytes in {:.1}s", bytes.len(), started.elapsed().as_secs_f64()),
+                                Err(e) => format!("error after {:.1}s: {e}", started.elapsed().as_secs_f64()),
+                            };
+                            let _ = std::fs::write(log, text);
+                        })
+                        .ok();
+                }
+            }
         }
         // Worker results: connect and sync never touch the UI thread while the network runs.
         let connected = self.connect_rx.as_ref().and_then(|rx| rx.try_recv().ok());

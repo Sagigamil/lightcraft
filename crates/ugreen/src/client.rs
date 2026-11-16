@@ -1,6 +1,7 @@
 //! UGOS Pro / UGREENlink client. HTTPS requests go through `ureq` (rustls), which streams large
 //! upload bodies the way the official clients do; no credentials are kept after login unless the
 //! caller explicitly stores the returned `Session`.
+use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -376,8 +377,19 @@ impl Client {
         // Not `json_headers`: two Content-Type headers make UGOS parse the multipart body as JSON.
         let headers = vec![("Content-Type", format!("multipart/form-data; boundary={boundary}"))];
         progress(1);
-        self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUpload", None, true, Some(&multipart), &headers)
-            .map_err(|e| Error::Other(format!("upload pre-upload: {e}")))?;
+        let mut pre_attempt = 0u32;
+        loop {
+            match self.api::<Value>("POST", "/ugreen/v1/filemgr/fileUpload", None, true, Some(&multipart), &headers) {
+                Ok(_) => break,
+                Err(e) => {
+                    pre_attempt += 1;
+                    if pre_attempt >= 4 {
+                        return Err(Error::Other(format!("upload pre-upload after {pre_attempt} tries: {e}")));
+                    }
+                    std::thread::sleep(Duration::from_millis((500u64 << pre_attempt.min(4)).min(4000)));
+                }
+            }
+        }
         progress(2);
 
         let mut offset = self.uploaded_bytes(dir, &uuid, bytes.len()).map(|done| usize::try_from(done).unwrap_or(0)).unwrap_or(0).min(bytes.len());
@@ -451,28 +463,40 @@ impl Client {
     }
 
     pub fn download_limited(&self, path: &str, max: u64) -> Result<Vec<u8>, Error> {
+        let body = serde_json::to_vec(&json!({ "paths": [path], "type": 4, "intranet_share_id": 0 }))?;
+        let _ = self.api::<Value>("POST", "/ugreen/v1/filemgr/detectionPermissions", None, true, Some(&body), &json_headers());
+        let mut out = Vec::new();
         let mut last = None;
-        for attempt in 0..4u32 {
-            match self.download_once(path, max) {
-                Ok(bytes) => return Ok(bytes),
-                Err(e) => {
-                    // The relay occasionally closes a large read without a TLS close_notify;
-                    // a fresh token + connection usually succeeds.
-                    let retry = matches!(&e, Error::Other(_) | Error::Http(_));
-                    last = Some(e);
-                    if !retry || attempt == 3 {
+        let mut stalled = 0u32;
+        for attempt in 0..8u32 {
+            let before = out.len();
+            match self.download_step(path, &mut out, max) {
+                Ok(true) => return Ok(out),
+                Ok(false) => {
+                    // The relay closed a large read; the next attempt asks for the remaining
+                    // bytes with Range instead of downloading the whole file again.
+                    stalled = if out.len() > before { 0 } else { stalled + 1 };
+                    if stalled >= 3 {
+                        last = Some(Error::Other("download made no progress after retries".into()));
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis((750u64 << attempt).min(4000)));
+                    std::thread::sleep(Duration::from_millis((400u64 << attempt.min(3)).min(2000)));
+                }
+                Err(e) => {
+                    let retry = matches!(&e, Error::Other(_) | Error::Http(_));
+                    last = Some(e);
+                    if !retry {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis((750u64 << attempt.min(3)).min(4000)));
                 }
             }
         }
         Err(last.unwrap_or_else(|| Error::Other("download failed".into())))
     }
 
-    fn download_once(&self, path: &str, max: u64) -> Result<Vec<u8>, Error> {
-        let body = serde_json::to_vec(&json!({ "paths": [path], "type": 4, "intranet_share_id": 0 }))?;
-        let _ = self.api::<Value>("POST", "/ugreen/v1/filemgr/detectionPermissions", None, true, Some(&body), &json_headers());
+    /// One download request, appending to `out`. Returns true when the body is complete.
+    fn download_step(&self, path: &str, out: &mut Vec<u8>, max: u64) -> Result<bool, Error> {
         let mut request = self
             .agent
             .get(self.url("/ugreen/v2/filemgr/getDownloadToken", None)?.display())
@@ -500,15 +524,51 @@ impl Client {
         };
         let url = Self::full_url(&url);
         let mut request = self.agent.get(&url).header("Referer", &url);
+        if !out.is_empty() {
+            request = request.header("Range", format!("bytes={}-", out.len()));
+        }
         for (k, v) in self.auth_headers()? {
             request = request.header(k, v);
         }
         let mut response = request.call().map_err(|e| Error::Other(e.to_string()))?;
         let status = response.status().as_u16();
+        if status == 416 && !out.is_empty() {
+            return Ok(true);
+        }
         if !(200..300).contains(&status) {
             return Err(Error::Other(format!("HTTP {status} from {url}")));
         }
-        response.body_mut().with_config().limit(max).read_to_vec().map_err(|e| Error::Other(e.to_string()))
+        // A 200 means the server ignored Range: start the object again.
+        if status == 200 {
+            out.clear();
+        }
+        let content_length = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+        let start = out.len() as u64;
+        let mut reader = response.body_mut().as_reader();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut interrupted = false;
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let next = out.len().checked_add(n).ok_or_else(|| Error::Other("download size overflow".into()))?;
+                    if next as u64 > max {
+                        return Err(Error::Other(format!("response exceeds {max} bytes")));
+                    }
+                    out.extend_from_slice(buffer.get(..n).unwrap_or_default());
+                }
+                Err(e) => {
+                    interrupted = true;
+                    if std::env::var_os("LIGHTCRAFT_UGREEN_DEBUG").is_some() {
+                        eprintln!("download interrupted at {} bytes: {e}", out.len());
+                    }
+                    break;
+                }
+            }
+        }
+        let expected = content_length.map(|len| start.saturating_add(len));
+        let complete = !interrupted && expected.is_none_or(|len| out.len() as u64 == len);
+        Ok(complete)
     }
 
     /// Soft-delete (UGOS recycle bin).
@@ -752,7 +812,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let payload = b"hello retry";
             let mut file_attempts = 0;
-            for _ in 0..6 {
+            for _ in 0..5 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut head = Vec::new();
                 let mut buf = [0u8; 4096];

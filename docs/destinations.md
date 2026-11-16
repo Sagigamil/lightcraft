@@ -158,7 +158,9 @@ The manifest now requests `android.permission.INTERNET`.
   bar. It measures successful 1 MiB slices, so it falls to 0 while the readback
   SHA-256 verification is downloading the files.
 - The relay occasionally closes a large verification download without a TLS
-  `close_notify`; each download is retried with a fresh token and connection.
+  `close_notify`; downloads now stream into a buffer and resume the remaining
+  bytes with an HTTP `Range` request (falling back to a full retry if the server
+  ignores Range). Pre-upload handshakes are also retried four times.
 - An album's folder is always derived from the shared base and its **current**
   name. A renamed or recreated album gets its own folder instead of reusing the
   old album's `album.json` (which would fail the identity check).
