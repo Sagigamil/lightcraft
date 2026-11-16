@@ -426,7 +426,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // info-overlay toggle): the file name at the top of the image unless the info overlay
     // already shows it
     if app.ui.info_overlay == crate::state::InfoOverlay::Off {
-        filename_overlay(&p, canvas, &photo.file_name);
+        // a stand-in (the thumbnail) is shown while the real render is on its way: spin next to the
+        // name, but not when that render failed (the failure message tells its own story)
+        let loading = shown != "render" && app.renderer.failure(Slot::Main).is_none();
+        filename_overlay(&p, canvas, &photo.file_name, app.session.photo_on_device(&photo), app.session.photo_on_destination(id), loading);
     }
     if !fullscreen {
         filter_pill(app, ui, canvas);
@@ -558,7 +561,7 @@ fn info_overlay(app: &LightcraftApp, p: &egui::Painter, canvas: Rect, photo: &li
 
 /// The opened photo's file name at the canvas' top left, shown when the info overlay is off so
 /// the photo is always identifiable (full-screen, or on touch devices with no overlay toggle).
-fn filename_overlay(p: &egui::Painter, canvas: Rect, name: &str) {
+fn filename_overlay(p: &egui::Painter, canvas: Rect, name: &str, device: bool, cloud: bool, loading: bool) {
     let t = Tokens::get(p.ctx());
     let g = p.layout_no_wrap(name.to_owned(), t.semibold(15.0), Color32::WHITE);
     let at = pos2(canvas.left() + 14.0, canvas.top() + 12.0);
@@ -566,7 +569,17 @@ fn filename_overlay(p: &egui::Painter, canvas: Rect, name: &str) {
     // a soft shadow keeps the text readable on bright photos
     p.galley(at + vec2(1.0, 1.0), g.clone(), Color32::from_black_alpha(200));
     p.galley(at, g, Color32::WHITE);
-    register(p.ctx(), "canvas:filename", rect);
+    let mut right = rect.right();
+    // where the photo is (device / verified destination), and whether what is shown is still the
+    // small stand-in while the real render downloads
+    if device || cloud {
+        right += 8.0 + crate::widgets::storage_badges(p, pos2(right + 8.0, rect.center().y - 7.0), 14.0, Color32::WHITE, device, cloud, true);
+    }
+    if loading {
+        crate::widgets::loading_spinner(p, pos2(right + 9.0, rect.center().y), 5.5, Color32::WHITE);
+        right += 18.0;
+    }
+    register(p.ctx(), "canvas:filename", Rect::from_min_max(rect.min, pos2(right, rect.max.y)));
 }
 
 /// What the user did to a face box this frame.

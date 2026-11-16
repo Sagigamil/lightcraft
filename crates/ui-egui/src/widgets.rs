@@ -19,8 +19,7 @@ pub fn register(ctx: &egui::Context, id: impl Into<String>, rect: Rect) {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0.push((id, rect)));
 }
 
-/// Give `r` the keyboard focus once, when the field first appears (or reappears after not being
-/// shown for a pass), never again while it stays on screen.
+/// Give `r` the keyboard focus once, when the field first appears (or reappears after not being/// shown for a pass), never again while it stays on screen.
 ///
 /// Don't call `Response::request_focus` every frame: each call also asks egui to interrupt the
 /// IME, which egui-winit turns into `set_ime_allowed(false)` + `set_ime_allowed(true)`. On
@@ -43,6 +42,43 @@ pub fn autofocus(r: &Response) {
 
 pub fn take_registry(ctx: &egui::Context) -> Vec<(String, Rect)> {
     ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0))
+}
+
+/// Storage badges for a photo, left to right from `at`: a device icon (its own file is on this
+/// device) and a cloud icon (a verified destination copy exists). Both may show together.
+/// `shadow` paints a dark underlay for drawing over a photo. Returns the width used (0 when
+/// neither shows).
+pub fn storage_badges(p: &egui::Painter, at: egui::Pos2, size: f32, color: Color32, device: bool, cloud: bool, shadow: bool) -> f32 {
+    let mut x = at.x;
+    for (on, icon) in [(device, Icon::Device), (cloud, Icon::Cloud)] {
+        if !on {
+            continue;
+        }
+        let r = Rect::from_min_size(pos2(x, at.y), vec2(size, size));
+        if shadow {
+            paint(p, r.translate(vec2(1.0, 1.0)), icon, Color32::from_black_alpha(160));
+        }
+        paint(p, r, icon, color);
+        x += size + 4.0;
+    }
+    if x > at.x { x - at.x } else { 0.0 }
+}
+
+/// A rotating loading arc: call it every frame while a stand-in (a thumbnail) is shown and the
+/// real render is on its way. It requests repaints so the arc keeps turning.
+pub fn loading_spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
+    let time = p.ctx().input(|i| i.time) as f32;
+    let start = time * 4.5;
+    let n = 20;
+    let points: Vec<egui::Pos2> = (0..=n)
+        .map(|i| {
+            let a = start + (i as f32 / n as f32) * std::f32::consts::TAU * 0.75;
+            center + vec2(a.cos() * radius, a.sin() * radius)
+        })
+        .collect();
+    p.add(egui::Shape::line(points.iter().map(|q| *q + vec2(1.0, 1.0)).collect(), egui::Stroke::new(1.8, Color32::from_black_alpha(150))));
+    p.add(egui::Shape::line(points, egui::Stroke::new(1.6, color)));
+    p.ctx().request_repaint();
 }
 
 // ------------------------------------------------------------------ preview-only raws

@@ -14,6 +14,8 @@ pub enum Icon {
     Share,
     Help,
     Cloud,
+    /// This device (a phone outline): the photo's own file is present here.
+    Device,
     Sliders,
     Crop,
     Eraser,
@@ -195,6 +197,12 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.arc(10.5, 8.5, 4.5, 190.0, 340.0);
             pen.arc(14.0, 11.8, 3.2, 270.0, 450.0);
             pen.line(&[(7.0, 15.0), (14.0, 15.0)]);
+        }
+        Device => {
+            // a phone: body outline, screen inset and the home bar
+            pen.closed(&[(6.5, 2.5), (13.5, 2.5), (13.5, 17.5), (6.5, 17.5)]);
+            pen.line(&[(8.5, 4.5), (11.5, 4.5)]);
+            pen.line(&[(9.0, 15.4), (11.0, 15.4)]);
         }
         Sliders => {
             for (y, x) in [(5.0, 12.0), (10.0, 7.0), (15.0, 13.0)] {

@@ -865,6 +865,27 @@ impl Session {
         self.destination_io = Some(io);
     }
 
+    /// Does this photo have a verified copy at a destination? (The grid and loupe show a cloud
+    /// badge for it; the copy is only recorded after a sync verified it.)
+    pub fn photo_on_destination(&self, id: PhotoId) -> bool {
+        self.destination_photos.contains(&id)
+    }
+
+    /// Is the photo's own file on this device? A `ugreen://` source is the NAS copy, and an
+    /// unknown answer (the background probe has not looked yet) shows nothing rather than guess.
+    pub fn photo_on_device(&self, photo: &Photo) -> bool {
+        match &photo.source {
+            Source::File { path } if !path.starts_with("ugreen://") => self.media.availability.exists(path) == Some(true),
+            _ => false,
+        }
+    }
+
+    /// Rebuild the per-photo destination index after the records change.
+    pub(crate) fn rebuild_destination_photos(&mut self) {
+        self.destination_photos =
+            self.destinations.records.iter().flat_map(|r| r.photos.iter().filter(|b| !b.original_path.is_empty()).map(|b| b.catalog_id)).collect();
+    }
+
     pub fn destination_record(&self, id: AlbumId) -> Option<&DestinationRecord> {
         self.destinations.record(id)
     }
@@ -1003,6 +1024,7 @@ impl Session {
             stored.album_id = destination::new_id();
         }
         self.destinations.upsert(id, stored.clone());
+        self.rebuild_destination_photos();
         self.save_destinations()?;
         Ok(self.destination_status(id).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null))
     }
@@ -1096,6 +1118,7 @@ impl Session {
             self.commit("Sync Album to Destination", Op::Batch { ops })?;
         }
         self.destinations.upsert(id, record.clone());
+        self.rebuild_destination_photos();
         self.save_destinations()?;
         Ok(json!({
             "album": id.0,
@@ -1149,6 +1172,7 @@ impl Session {
             return;
         }
         self.destinations.remove(id);
+        self.rebuild_destination_photos();
         set_album_paused(id.0, false);
         if let Err(e) = self.save_destinations() {
             log::error!("destinations: {e}");
@@ -1332,6 +1356,7 @@ impl Session {
         record.ledger.verified_files = head.manifest.photos.len();
         record.ledger.available = Some(true);
         self.destinations.upsert(album_id, record);
+        self.rebuild_destination_photos();
         self.save_destinations()?;
         Ok(json!({ "album": album_id.0, "albumId": album_uuid, "photos": photos.len(), "revision": head.manifest.revision }))
     }

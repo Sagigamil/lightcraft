@@ -207,6 +207,8 @@ pub struct Session {
     pub library: Option<library::Library>,
     /// Device-local destination bindings and sync ledgers (persisted in `destinations.json`).
     pub destinations: destinations::Destinations,
+    /// Photos with a verified destination copy (the cloud badge in the UI).
+    pub destination_photos: std::collections::HashSet<PhotoId>,
     /// Storage operations for destination albums; the Android host installs its SAF backend.
     pub destination_io: Option<std::sync::Arc<dyn destinations::DestinationIo>>,
     /// Identity of current library opening; refreshed only after a successful open.
@@ -302,6 +304,7 @@ impl Session {
             active_spot: None,
             library: None,
             destinations: destinations::Destinations::default(),
+            destination_photos: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             destination_io: Some(Arc::new(destinations::LocalDestinationIo)),
             #[cfg(target_arch = "wasm32")]

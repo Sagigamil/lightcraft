@@ -339,6 +339,31 @@ fn resyncing_reuses_the_albums_own_verified_copy() {
     assert_eq!(again["revision"], 2);
 }
 
+/// The UI's storage badges: a photo is "on destination" once a sync verified its copy, and "on
+/// device" while its own file is present.
+#[test]
+fn synced_photos_are_marked_on_destination_and_on_device() {
+    let memory = Memory::default();
+    let album = AlbumId(90_008);
+    let photo = PhotoId(90_008);
+    let mut s = session_with_album(&memory, album, &[(photo, "content://source/marks", b"marks")]);
+    assert!(!s.photo_on_destination(photo));
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Marks"})).unwrap();
+    assert!(!s.photo_on_destination(photo), "configuring alone verifies nothing");
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert!(s.photo_on_destination(photo));
+
+    s.media.availability.set_probe(Arc::new(|path: &str| path == "content://source/marks"));
+    let on_device = s.catalog.photo(photo).unwrap().clone();
+    assert!(s.photo_on_device(&on_device));
+    let mut nas = (*on_device).clone();
+    nas.source = Source::File { path: "ugreen://nas/volume1/LightCraft/Marks/a.jpg".into() };
+    assert!(!s.photo_on_device(&nas), "a ugreen:// source is the NAS copy, not this device");
+
+    s.execute("album.delete", &json!({"id": album.0})).unwrap();
+    assert!(!s.photo_on_destination(photo), "deleting the album drops the badge");
+}
+
 /// Deleting an album drops its destination binding (but never deletes anything on the
 /// destination), so no orphan record is left for auto-sync to keep examining.
 #[test]
