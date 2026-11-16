@@ -595,6 +595,8 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     let on_device = app.session.photo_on_device(&photo);
     let cloud = if lightcraft_engine::destinations::photo_uploading(id) {
         crate::widgets::CloudMark::Uploading
+    } else if app.session.photo_unreadable(id) {
+        crate::widgets::CloudMark::Unreadable
     } else if app.session.photo_on_destination(id) {
         crate::widgets::CloudMark::Synced
     } else {

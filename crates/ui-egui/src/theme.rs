@@ -63,6 +63,8 @@ pub struct Tokens {
     pub reject: Color32,
     /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber.
     pub caution: Color32,
+    /// A failure that is kept visible, e.g. a photo whose original can no longer be read.
+    pub danger: Color32,
     pub mask_overlay: Color32,
     // metrics (points)
     pub top_bar_h: f32,
@@ -104,6 +106,7 @@ impl Default for Tokens {
             pick: Color32::from_rgb(0xf0, 0xf0, 0xf0),
             reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
             caution: Color32::from_rgb(0xe3, 0xa8, 0x3c),
+            danger: Color32::from_rgb(0xe0, 0x4a, 0x4a),
             mask_overlay: Color32::from_rgba_unmultiplied(0xe0, 0x20, 0x30, 110),
             top_bar_h: 42.0,
             bottom_bar_h: 48.0,

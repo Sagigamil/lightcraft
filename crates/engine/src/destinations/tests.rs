@@ -471,6 +471,46 @@ fn synced_photos_are_marked_on_destination_and_on_device() {
     assert!(!s.photo_on_destination(photo), "deleting the album drops the badge");
 }
 
+/// A photo whose original is gone (no local file and no verified copy in any album) is skipped
+/// instead of failing the album: the rest still syncs, the lost photo is recorded as unreadable so
+/// the grid can mark it red, and its name comes back in the result so the host can report it.
+#[test]
+fn an_unreadable_original_is_skipped_and_kept_visible() {
+    let memory = Memory::default();
+    let album = AlbumId(90_010);
+    let (readable, missing) = (PhotoId(90_011), PhotoId(90_012));
+    let mut s = session_with_album(
+        &memory,
+        album,
+        &[(readable, "content://source/readable", b"readable"), (missing, "content://source/missing", b"missing")],
+    );
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Missing"})).unwrap();
+    // The local original vanished and no destination holds a copy of it.
+    memory.sources.lock().unwrap().remove("content://source/missing");
+
+    let synced = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(synced["files"], 1, "{synced}");
+    assert_eq!(synced["skipped"], json!(["90012.jpg"]), "{synced}");
+    assert_eq!(synced["dot"], "green", "the readable photos are verified: {synced}");
+    assert!(s.photo_on_destination(readable));
+    assert!(!s.photo_on_destination(missing));
+    assert!(!s.photo_unreadable(readable));
+    assert!(s.photo_unreadable(missing), "the lost original stays marked");
+
+    // The mark is part of the record, so it survives reloading `destinations.json`.
+    s.destination_unreadable.clear();
+    s.rebuild_destination_photos();
+    assert!(s.photo_unreadable(missing));
+
+    // Restoring the file clears the mark on the next sync.
+    memory.put_source("content://source/missing", b"missing");
+    let again = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(again["skipped"], json!([]), "{again}");
+    assert_eq!(again["files"], 2, "{again}");
+    assert!(!s.photo_unreadable(missing));
+    assert!(s.photo_on_destination(missing));
+}
+
 /// Deleting an album drops its destination binding (but never deletes anything on the
 /// destination), so no orphan record is left for auto-sync to keep examining.
 #[test]

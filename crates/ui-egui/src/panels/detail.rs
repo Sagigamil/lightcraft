@@ -431,6 +431,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let loading = shown != "render" && app.renderer.failure(Slot::Main).is_none();
         let cloud = if lightcraft_engine::destinations::photo_uploading(id) {
             crate::widgets::CloudMark::Uploading
+        } else if app.session.photo_unreadable(id) {
+            crate::widgets::CloudMark::Unreadable
         } else if app.session.photo_on_destination(id) {
             crate::widgets::CloudMark::Synced
         } else {

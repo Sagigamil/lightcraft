@@ -1210,15 +1210,31 @@ impl App {
                         if let Err(e) = self.inner.session.persist() {
                             self.inner.toast_error(ctx, e.to_string());
                         } else {
-                            self.inner.toast(
-                                ctx,
-                                format!(
-                                    "Synced \"{}\": {} verified file(s), {} bytes",
-                                    job.name,
-                                    v.get("files").and_then(Value::as_u64).unwrap_or(0),
-                                    v.get("bytes").and_then(Value::as_u64).unwrap_or(0)
-                                ),
-                            );
+                            let files = v.get("files").and_then(Value::as_u64).unwrap_or(0);
+                            let bytes = v.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                            let skipped: Vec<String> = v
+                                .get("skipped")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                                .unwrap_or_default();
+                            if skipped.is_empty() {
+                                self.inner.toast(ctx, format!("Synced \"{}\": {files} verified file(s), {bytes} bytes", job.name));
+                            } else {
+                                // The album synced; only these originals could not be read. Keep
+                                // the error visible (red cloud + the notice list) rather than
+                                // failing the whole album.
+                                self.inner.toast(
+                                    ctx,
+                                    format!(
+                                        "Synced \"{}\": {files} verified file(s), {bytes} bytes; {} original(s) can't be read",
+                                        job.name,
+                                        skipped.len()
+                                    ),
+                                );
+                                for name in skipped {
+                                    self.inner.notices.push(format!("Can't read the original of {name}"));
+                                }
+                            }
                         }
                     }
                     Err(e) => {

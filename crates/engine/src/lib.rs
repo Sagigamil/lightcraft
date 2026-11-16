@@ -209,6 +209,8 @@ pub struct Session {
     pub destinations: destinations::Destinations,
     /// Photos with a verified destination copy (the cloud badge in the UI).
     pub destination_photos: std::collections::HashSet<PhotoId>,
+    /// Photos whose last sync found no readable original: the red cloud badge in the UI.
+    pub destination_unreadable: std::collections::HashSet<PhotoId>,
     /// Bumped whenever the destination index changes: the storage filter's view key includes it.
     pub destination_revision: u64,
     /// Storage operations for destination albums; the Android host installs its SAF backend.
@@ -307,6 +309,7 @@ impl Session {
             library: None,
             destinations: destinations::Destinations::default(),
             destination_photos: Default::default(),
+            destination_unreadable: Default::default(),
             destination_revision: 0,
             #[cfg(not(target_arch = "wasm32"))]
             destination_io: Some(Arc::new(destinations::LocalDestinationIo)),

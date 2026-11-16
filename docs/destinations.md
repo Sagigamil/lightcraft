@@ -58,6 +58,13 @@ it at storage time; there is **no WebDAV or protocol fallback**.
    photo's fallback to the destination document URI. When the SD source is
    gone, rendering, previews, merge and export read the fallback.
 
+A photo whose original cannot be read from anywhere (no local file and no
+verified copy in any album) does **not** fail the album: it is skipped, the
+other photos sync and publish as usual, the name is reported back in the
+result (`skipped`), and the record keeps it in `unreadable` so the grid and the
+loupe draw its cloud **red** across restarts. A later sync that can read the
+file clears the mark, and the file is then uploaded normally.
+
 The album dot is derived from the persisted ledger and the album's portable
 fingerprint:
 
@@ -165,7 +172,10 @@ The manifest now requests `android.permission.INTERNET`.
   file is on this device and a **cloud icon** when a verified destination copy
   exists (both at once when the file is local and synced). While a sync worker is
   actually processing a photo (reading, uploading, verifying it — not while it
-  waits in the queue) that photo's cloud is drawn **orange**.
+  waits in the queue) that photo's cloud is drawn **orange**. A photo whose
+  original could not be read on the last sync keeps a **red** cloud until a sync
+  reads it again; the album itself stays synced and the error is listed in the
+  notices.
 - UGREENlink uploads are sliced at 1 MiB using the protocol's `begin_size` /
   `current_size` resume fields. The relay closes a single request that grows past
   roughly 1–1.5 MiB from a slow uplink; a 19.6 MB RW2 syncs and verifies in about

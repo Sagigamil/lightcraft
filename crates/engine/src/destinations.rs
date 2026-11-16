@@ -185,7 +185,8 @@ pub fn retryable_error(message: &str) -> bool {
         "cannot replace an interrupted object",
         "paused by the user",
         // A photo with no local file and no verified destination copy: retrying cannot help until
-        // the file is restored or the photo is removed from the album.
+        // the file is restored or the photo is removed from the album. The worker skips just that
+        // photo (the album still syncs) and the grid marks it with a red cloud.
         "can't read the original",
     ];
     !PERMANENT.iter().any(|reason| lower.contains(reason))
@@ -267,6 +268,10 @@ pub struct DestinationRecord {
     pub fingerprint: u64,
     pub verified_fingerprint: Option<u64>,
     pub last_sync: Option<String>,
+    /// Photos last examined without any readable original (no local file and no verified copy in
+    /// any album). The sync skips them instead of failing the whole album, and the grid shows a
+    /// red cloud so the lost file stays visible. A later sync that reads the photo clears it.
+    pub unreadable: Vec<PhotoId>,
 }
 
 impl Default for DestinationRecord {
@@ -280,6 +285,7 @@ impl Default for DestinationRecord {
             fingerprint: 0,
             verified_fingerprint: None,
             last_sync: None,
+            unreadable: Vec::new(),
         }
     }
 }
@@ -493,6 +499,9 @@ pub struct DestinationJobResult {
     pub files: usize,
     pub bytes: u64,
     pub fingerprint: u64,
+    /// File names of the photos this run had to skip because no readable original existed. The
+    /// rest of the album is synced and published as usual.
+    pub skipped: Vec<String>,
 }
 
 impl DestinationJob {
@@ -554,6 +563,15 @@ impl DestinationJob {
         let files_done = AtomicU64::new(0);
         let failure: Mutex<Option<String>> = Mutex::new(None);
         let finished: Mutex<Vec<(usize, BoundPhoto, PortablePhoto)>> = Mutex::new(Vec::new());
+        // Photos whose original could not be read from any source. One lost file must not stop the
+        // album: record it, keep the rest syncing, and let the UI mark it red.
+        let skipped: Mutex<Vec<(usize, PhotoId)>> = Mutex::new(Vec::new());
+        // One photo's outcome. A missing original is a per-photo skip; anything else fails the job
+        // (transport and checksum errors are retried by the host, the rest need the user).
+        enum Stage {
+            Synced(BoundPhoto, PortablePhoto),
+            Unreadable,
+        }
         // Register this album so the shared gate reserves a fair share for it, and drop the
         // registration as soon as the photo stage ends so publishing is not counted as uploading.
         let job_guard = begin_upload_job(self.album.0);
@@ -593,7 +611,7 @@ impl DestinationJob {
                         // The UI shows an orange cloud for the photos actually in this stage (not
                         // the queued ones) while the worker reads, uploads and verifies.
                         let _uploading = begin_photo_upload(photo.id);
-                        let outcome = (|| -> std::result::Result<(BoundPhoto, PortablePhoto), String> {
+                        let outcome = (|| -> std::result::Result<Stage, String> {
                             let fingerprint = photo_fingerprint(photo);
                             let old = record.photos.iter().find(|b| b.catalog_id == photo.id).cloned();
                             let mut bound = match old {
@@ -617,7 +635,14 @@ impl DestinationJob {
                                 total_files,
                                 stage: 4,
                             });
-                            let bytes = read_photo_bytes(io, photo, &record, &self.copies)?;
+                            let bytes = match read_photo_bytes(io, photo, &record, &self.copies) {
+                                Ok(bytes) => bytes,
+                                // No local file and no verified copy in any album: nothing to
+                                // upload, and retrying cannot help until the file is restored.
+                                // Skip this photo so the rest of the album still syncs.
+                                Err(e) if !retryable_error(&e) => return Ok(Stage::Unreadable),
+                                Err(e) => return Err(e),
+                            };
                             progress(DestinationProgress {
                                 completed_bytes: completed.load(Ordering::Relaxed),
                                 total_bytes,
@@ -693,16 +718,22 @@ impl DestinationJob {
                                 edit_path: bound.edit_path.clone(),
                                 edit_sha256: bound.edit_sha256.clone(),
                             };
-                            Ok((bound, portable))
+                            Ok(Stage::Synced(bound, portable))
                         })();
                         match outcome {
-                            Ok((bound, portable)) => {
+                            Ok(Stage::Synced(bound, portable)) => {
                                 if let Ok(mut list) = finished.lock() {
                                     list.push((index, bound, portable));
                                 }
                                 let done_bytes = completed.fetch_add(photo.file_size, Ordering::Relaxed) + photo.file_size;
                                 let done_files = files_done.fetch_add(1, Ordering::Relaxed) + 1;
                                 progress(DestinationProgress { completed_bytes: done_bytes, total_bytes, files: done_files, total_files, stage: 7 });
+                            }
+                            Ok(Stage::Unreadable) => {
+                                log::warn!("destination: {}: can't read the original; skipped for this sync", photo.file_name);
+                                if let Ok(mut list) = skipped.lock() {
+                                    list.push((index, photo.id));
+                                }
                             }
                             Err(e) => {
                                 if let Ok(mut slot) = failure.lock()
@@ -721,6 +752,12 @@ impl DestinationJob {
             return Err(e);
         }
         drop(job_guard);
+        // Photos skipped because no readable original existed. The album still publishes; the
+        // record keeps the list so the UI can keep marking them red.
+        let mut unreadable = skipped.into_inner().unwrap_or_default();
+        unreadable.sort_unstable_by_key(|(index, _)| *index);
+        let unreadable_names: Vec<String> = unreadable.iter().filter_map(|(index, _)| self.photos.get(*index).map(|p| p.file_name.clone())).collect();
+        let unreadable_ids: Vec<PhotoId> = unreadable.iter().map(|(_, id)| *id).collect();
         let mut order = finished.into_inner().unwrap_or_default();
         order.sort_by_key(|(index, _, _)| *index);
         let mut bounds = Vec::with_capacity(order.len());
@@ -752,6 +789,7 @@ impl DestinationJob {
         record.ledger.started = true;
         record.ledger.error = None;
         record.ledger.conflict = false;
+        record.unreadable = unreadable_ids;
         Ok(DestinationJobResult {
             record,
             revision: manifest.revision,
@@ -759,6 +797,7 @@ impl DestinationJob {
             files: manifest.photos.len(),
             bytes: total,
             fingerprint,
+            skipped: unreadable_names,
         })
     }
 }
@@ -890,6 +929,13 @@ impl Session {
         self.destination_photos.contains(&id)
     }
 
+    /// Did the last sync for one of this photo's albums find no readable original (no local file
+    /// and no verified copy anywhere)? The grid shows a red cloud for it; syncing the rest of the
+    /// album still succeeded.
+    pub fn photo_unreadable(&self, id: PhotoId) -> bool {
+        self.destination_unreadable.contains(&id)
+    }
+
     /// Is the photo's own file on this device? A `ugreen://` source is the NAS copy, and an
     /// unknown answer (the background probe has not looked yet) shows nothing rather than guess.
     pub fn photo_on_device(&self, photo: &Photo) -> bool {
@@ -903,6 +949,7 @@ impl Session {
     pub(crate) fn rebuild_destination_photos(&mut self) {
         self.destination_photos =
             self.destinations.records.iter().flat_map(|r| r.photos.iter().filter(|b| !b.original_path.is_empty()).map(|b| b.catalog_id)).collect();
+        self.destination_unreadable = self.destinations.records.iter().flat_map(|r| r.unreadable.iter().copied()).collect();
         self.destination_revision = self.destination_revision.wrapping_add(1);
     }
 
@@ -1171,6 +1218,7 @@ impl Session {
             "commit": result.token,
             "files": result.files,
             "bytes": result.bytes,
+            "skipped": result.skipped,
             "dot": if record.verified_fingerprint.is_some() { SyncDot::Green } else { SyncDot::Orange },
             "label": if record.verified_fingerprint.is_some() { "Synced" } else { "Syncing" },
         }))
