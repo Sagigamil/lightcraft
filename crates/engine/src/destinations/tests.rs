@@ -428,6 +428,19 @@ fn the_storage_filter_selects_device_and_destination_photos() {
     assert_eq!(sorted(s.visible()), vec![one], "on the device and on the cloud");
 }
 
+/// An album explicitly started during "Pause all" is exempt; clearing the pause (or pausing again)
+/// drops the exemption.
+#[test]
+fn an_explicit_album_can_be_exempt_from_pause_all() {
+    let album = 90_015;
+    assert!(!album_allowed_while_paused(album));
+    allow_album_while_paused(album);
+    assert!(album_allowed_while_paused(album));
+    // set_sync_paused clears every exemption (Resume all, or Pause all again)
+    set_sync_paused(false);
+    assert!(!album_allowed_while_paused(album));
+}
+
 /// The UI's storage badges: a photo is "on destination" once a sync verified its copy, and "on
 /// device" while its own file is present.
 #[test]

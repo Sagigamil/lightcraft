@@ -214,7 +214,11 @@ The manifest now requests `android.permission.INTERNET`.
   album, and a running job stops before its next photo (releasing that job's hold on
   the wake/Wi-Fi locks). Resuming clears the flag and starts the sync again. The
   separate **Pause all** button (sync strip and UGREEN settings) is a session-wide
-  stop for every album; it is in memory only. The queue and active jobs are in
+  stop for every album; it is in memory only. An album's **Sync to UGREEN** (or Sync Now /
+  Resume sync) while **Pause all** is on starts **only that album**: it keeps the session-wide
+  pause for the queue, automatic sync and every other album. The strip then reads **Pause all**
+  again, and pressing it drops that album's exemption and stops it too; **Resume all** (shown when
+  nothing is running) clears the pause and starts the queue. The queue and active jobs are in
   memory, so a process restart starts fresh (paused albums excepted).
 - Deleting an album drops its destination binding and pause from
   `destinations.json`, but never deletes anything on the destination: the remote

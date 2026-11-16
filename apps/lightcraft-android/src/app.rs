@@ -675,6 +675,15 @@ impl App {
     /// starts the job. Automatic sync, Sync All and the queue skip a paused album instead, so the
     /// pause survives until the user does this.
     fn resume_album(&mut self, id: u64) -> Result<(), String> {
+        if lightcraft_engine::destinations::sync_paused() {
+            // "Pause all" stays in force, but this explicit request lets just this album run: the
+            // queue, automatic sync and every other album remain paused. The lock is reacquired
+            // for the job; pressing Pause all again drops the exemption and stops it.
+            lightcraft_engine::destinations::allow_album_while_paused(id);
+            let _ = self.bridge.call(json!({"op": "syncServicePause", "paused": false}));
+        }
+        // The queue may still hold it from the paused period: start it directly instead.
+        self.sync_queue.retain(|queued| *queued != id);
         if self.inner.session.destination_record(lightcraft_catalog::AlbumId(id)).is_some_and(|r| r.ledger.paused) {
             self.inner.run("destination.pause", json!({"id": id, "paused": false}))?;
         }
@@ -692,8 +701,11 @@ impl App {
         if self.inner.session.destination_record(lightcraft_catalog::AlbumId(id)).is_some_and(|r| r.ledger.paused) {
             return Ok(());
         }
-        if self.sync_jobs.len() >= capacity || lightcraft_engine::destinations::sync_paused() {
-            // No free album slot (or paused): queue it instead of losing the request.
+        if self.sync_jobs.len() >= capacity
+            || (lightcraft_engine::destinations::sync_paused() && !lightcraft_engine::destinations::album_allowed_while_paused(id))
+        {
+            // No free album slot, or everything is paused and this album was not explicitly
+            // started: queue it instead of losing the request.
             if !self.sync_queue.contains(&id) {
                 self.sync_queue.push_back(id);
                 let name =
@@ -794,9 +806,17 @@ impl App {
                     let rate = sample.rate;
                     drop(sample);
                     if update {
+                        // Pause all keeps saying so: an album that was not explicitly started
+                        // during it is only finishing its in-flight photo, not syncing.
+                        let title =
+                            if lightcraft_engine::destinations::sync_paused() && !lightcraft_engine::destinations::album_allowed_while_paused(id) {
+                                "Sync paused"
+                            } else {
+                                notify_title.as_str()
+                            };
                         let _ = notify_bridge.call(json!({
                             "op": "syncServiceUpdate",
-                            "title": notify_title,
+                            "title": title,
                             "completed": p.completed_bytes,
                             "total": p.total_bytes,
                             "speed": rate
@@ -806,8 +826,9 @@ impl App {
                 let retry_title = notify_title.strip_prefix("Syncing ").map(|name| format!("Retrying {name}")).unwrap_or_else(|| "Retrying".into());
                 let mut attempt = 0u32;
                 let result = loop {
-                    // A pause stops retries too; an active job resumes here.
-                    lightcraft_engine::destinations::wait_until_resumed();
+                    // A pause stops retries too; an album explicitly started during "Pause all"
+                    // keeps retrying, everything else waits for Resume all.
+                    lightcraft_engine::destinations::wait_until_resumed_for(id);
                     worker_progress.retrying.store(0, Ordering::Relaxed);
                     match job.run_with_progress(&io, &report) {
                         Ok(result) => break Ok(result),
@@ -1546,7 +1567,8 @@ impl eframe::App for App {
                 }
             });
         }
-        if !self.sync_jobs.is_empty() {
+        // Paused with no running job still shows the strip: that is where Resume all lives.
+        if !self.sync_jobs.is_empty() || lightcraft_engine::destinations::sync_paused() {
             let paused = lightcraft_engine::destinations::sync_paused();
             let active = self.sync_jobs.len();
             let completed: u64 = self.sync_jobs.iter().map(|job| job.progress.completed.load(Ordering::Relaxed)).sum();
@@ -1556,22 +1578,37 @@ impl eframe::App for App {
                     ui.label(format!(
                         "{active} album(s) · {completed} / {total} bytes · ↑ {}{}",
                         speed_text(self.speed),
-                        if paused { " · all syncs paused after the current photo" } else { "" }
+                        if paused { if active > 0 { " · everything else stays paused" } else { " · all syncs paused" } } else { "" }
                     ));
-                    let pause_button = ui.button(if paused { "Resume all" } else { "Pause all" });
+                    // With nothing running the button resumes everything; with a job running it
+                    // pauses that job too (and drops its "started during Pause all" exemption).
+                    let resume = paused && active == 0;
+                    let pause_button = ui.button(if resume { "Resume all" } else { "Pause all" });
                     lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenPause", pause_button.rect);
                     if pause_button.clicked() {
-                        lightcraft_engine::destinations::set_sync_paused(!paused);
-                        let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": !paused}));
-                        let _ = self.bridge.call(json!({
-                            "op": "syncServiceUpdate",
-                            "title": if paused { "Syncing" } else { "Sync paused" },
-                            "completed": completed,
-                            "total": total,
-                            "speed": 0
-                        }));
-                        if paused {
+                        if resume {
+                            lightcraft_engine::destinations::set_sync_paused(false);
+                            let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": false}));
+                            let _ = self.bridge.call(json!({
+                                "op": "syncServiceUpdate",
+                                "title": "Syncing",
+                                "completed": completed,
+                                "total": total,
+                                "speed": 0
+                            }));
                             self.start_pending_jobs(&ctx);
+                        } else {
+                            // set_sync_paused(true) drops the per-album exemptions: an album
+                            // started during the pause stops like every other one.
+                            lightcraft_engine::destinations::set_sync_paused(true);
+                            let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": true}));
+                            let _ = self.bridge.call(json!({
+                                "op": "syncServiceUpdate",
+                                "title": "Sync paused",
+                                "completed": completed,
+                                "total": total,
+                                "speed": 0
+                            }));
                         }
                     }
                 });
@@ -1605,6 +1642,11 @@ impl eframe::App for App {
             if !self.ugreen.is_connected() {
                 self.inner.toast_error(&ctx, "Connect UGREENlink in the UGREEN settings first");
             } else {
+                // Sync All is an explicit request: it ends a session-wide "Pause all" as well.
+                if lightcraft_engine::destinations::sync_paused() {
+                    lightcraft_engine::destinations::set_sync_paused(false);
+                    let _ = self.bridge.call(json!({"op": "syncServicePause", "paused": false}));
+                }
                 let mut albums: Vec<(usize, u64)> = {
                     // Only albums the user already bound: a newly created album stays local until
                     // they press "Sync to UGREEN" on it. A paused album is skipped; Resume is the
@@ -1687,11 +1729,15 @@ impl eframe::App for App {
                     self.start_pending_jobs(ui.ctx());
                 }
                 let paused = lightcraft_engine::destinations::sync_paused();
-                if ui.button(if paused { "Resume all" } else { "Pause all" }).clicked() {
-                    lightcraft_engine::destinations::set_sync_paused(!paused);
-                    let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": !paused}));
-                    if paused {
+                let resume = paused && self.sync_jobs.is_empty();
+                if ui.button(if resume { "Resume all" } else { "Pause all" }).clicked() {
+                    if resume {
+                        lightcraft_engine::destinations::set_sync_paused(false);
+                        let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": false}));
                         self.start_pending_jobs(ui.ctx());
+                    } else {
+                        lightcraft_engine::destinations::set_sync_paused(true);
+                        let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": true}));
                     }
                 }
                 ui.separator();

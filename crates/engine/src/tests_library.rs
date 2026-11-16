@@ -423,7 +423,7 @@ fn a_library_open_elsewhere_is_refused() {
     // The owner compacts in the background and rewrites catalog.log: stop that while we compare
     // the log around the refused opener (it made this test flaky under load).
     if let Some(lib) = s.library.as_mut() {
-        lib.journal_mut().policy = lightcraft_catalog::SnapshotPolicy { max_records: usize::MAX, max_bytes: u64::MAX };
+        lib.journal_mut().policy = lightcraft_catalog::SnapshotPolicy { max_records: u64::MAX, max_bytes: u64::MAX };
     }
     while s.library.as_ref().is_some_and(|l| l.journal().snapshot_running()) {
         s.persist_if_dirty();
