@@ -1035,6 +1035,52 @@ impl App {
                         .ok();
                 }
             }
+            // One-shot cleanup: empty the configured shared folder (its entries only, not the
+            // folder itself). Runs on a worker because a dozen relay round-trips take a while.
+            let clear = dir.join("dest-clear-now");
+            if clear.exists() {
+                let _ = std::fs::remove_file(&clear);
+                let log = dir.join("dest-clear.txt");
+                let configured = self.ugreen_ui.folder.trim().to_string();
+                let base = if configured.is_empty() { self.ugreen.folder() } else { configured };
+                let text = match self.ugreen.connection() {
+                    None => "not connected".to_string(),
+                    Some(_) if base.is_empty() => "no shared folder configured".to_string(),
+                    Some(connection) => {
+                        let client = connection.client.clone();
+                        let root_type = connection.root_type;
+                        let log = log.clone();
+                        std::thread::Builder::new()
+                            .name("dest-clear".into())
+                            .spawn(move || {
+                                let text = match client.list_dir(&base, root_type) {
+                                    Err(e) => format!("list {base}: {e}"),
+                                    Ok(entries) => {
+                                        let mut out = Vec::new();
+                                        for entry in entries {
+                                            let path = if entry.path.is_empty() {
+                                                format!("{}/{}", base.trim_end_matches('/'), entry.name)
+                                            } else {
+                                                entry.path.clone()
+                                            };
+                                            match client.delete_forever(&path) {
+                                                Ok(()) => out.push(format!("deleted {path}")),
+                                                Err(e) => out.push(format!("FAILED {path}: {e}")),
+                                            }
+                                        }
+                                        if out.is_empty() { "already empty".to_string() } else { out.join("\n") }
+                                    }
+                                };
+                                let _ = std::fs::write(log, text);
+                            })
+                            .ok();
+                        "started".to_string()
+                    }
+                };
+                if text != "started" {
+                    let _ = std::fs::write(log, text);
+                }
+            }
         }
         // Worker results: connect and sync never touch the UI thread while the network runs.
         let connected = self.connect_rx.as_ref().and_then(|rx| rx.try_recv().ok());

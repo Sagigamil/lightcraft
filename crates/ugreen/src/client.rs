@@ -581,6 +581,14 @@ impl Client {
         Ok(())
     }
 
+    /// Hard-delete, bypassing the recycle bin. Only an explicit "clear the destination" action
+    /// uses this; normal syncs move interrupted objects to the recycle bin with [`Client::trash`].
+    pub fn delete_forever(&self, path: &str) -> Result<(), Error> {
+        let body = serde_json::to_vec(&json!({ "paths": [path], "forever": true }))?;
+        self.api::<Value>("POST", "/ugreen/v2/filemgr/delPaths", None, true, Some(&body), &json_headers())?;
+        Ok(())
+    }
+
     fn auth_headers(&self) -> Result<Vec<(&'static str, String)>, Error> {
         let session = self.session.as_ref().ok_or_else(|| Error::Other("not logged in".into()))?;
         let token = crypto::encrypt_base64(&session.token, &session.public_key)?;
