@@ -69,6 +69,27 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// Append one line to the library's `sync-log.txt`, so a run that stops with the screen locked can
+/// be diagnosed afterwards (the app's settings window shows the tail). Keeps the file bounded.
+fn log_sync(path: &Option<std::path::PathBuf>, line: &str) {
+    let Some(path) = path else { return };
+    use std::io::Write;
+    let stamp = lightcraft_catalog::rules::now();
+    let clock = stamp.get(11..19).unwrap_or(stamp.as_str());
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > 128 * 1024
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        // Keep the newest lines; the file would otherwise grow without bound.
+        let tail: Vec<&str> = text.lines().rev().take(300).collect();
+        let body = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        let _ = std::fs::write(path, format!("{body}\n"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{clock}] {line}");
+    }
+}
+
 /// What the next album-destination folder pick is for.
 enum DestinationPick {
     Sync(u64),
@@ -162,6 +183,9 @@ struct App {
     sync_started: Instant,
     /// Last soft-keyboard state sent to Android; `None` forces one sync on the first frame.
     ime_wanted: Option<bool>,
+    /// Android's battery-optimization exemption: `None` until asked. Without it several OEM builds
+    /// stop a foreground service soon after the screen locks.
+    battery_exempt: Option<bool>,
     /// Last catalog revision seen by the auto-sync debounce.
     auto_rev: u64,
     /// When the idle debounce expires; `None` means nothing to sync.
@@ -470,6 +494,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     inner.ui.touch_ui = true;
     let destination = bridge.call(json!({"op":"exportDestination"}))?;
     super::storage::set_export_destination(&mut inner, destination.get("value").and_then(Value::as_str).unwrap_or_default());
+    // Several OEM builds stop a foreground service shortly after the screen locks unless the app
+    // is exempt from battery optimization; ask once on the first sync (and from the settings).
+    let battery_exempt = bridge.call(json!({"op":"batteryExempt"})).ok().and_then(|value| value.get("value").and_then(Value::as_bool));
     let mut options = eframe::NativeOptions { android_app: Some(android), ..Default::default() };
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.device_descriptor = Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
@@ -521,6 +548,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 speed: 0.0,
                 sync_started: Instant::now(),
                 ime_wanted: None,
+                battery_exempt,
                 auto_rev: 0,
                 auto_at: None,
                 destination_pick: None,
@@ -545,6 +573,11 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
 }
 
 impl App {
+    /// Where the sync log lives (the library's folder), when the library is on disk.
+    fn sync_log_path(&self) -> Option<std::path::PathBuf> {
+        self.inner.session.library.as_ref().map(|library| library.dir.join("sync-log.txt"))
+    }
+
     fn save(&mut self) -> Result<(), String> {
         self.inner.session.persist().map_err(|e| e.to_string())?;
         self.inner.session.save_view();
@@ -796,11 +829,22 @@ impl App {
         // service only provides lifetime/locks and the notification; the Rust worker does the work.
         let total: u64 = job.photos.iter().map(|p| p.file_size).sum();
         let service_title = format!("Syncing {name}");
+        let log = self.inner.session.library.as_ref().map(|library| library.dir.join("sync-log.txt"));
+        log_sync(&log, &format!("start \"{name}\": {} photo(s), {total} bytes", job.photos.len()));
+        // Ask Android to exempt the app while a sync is planned: otherwise several OEM builds stop
+        // the foreground service a while after the screen locks.
+        if self.battery_exempt == Some(false) {
+            if let Ok(value) = self.bridge.call(json!({"op":"batteryExempt","request": true})) {
+                self.battery_exempt = value.get("value").and_then(Value::as_bool);
+            }
+        }
         // A job always needs the wake/Wi-Fi locks, even if "Pause all" released them earlier.
         let _ = self.bridge.call(json!({"op":"syncServicePause", "paused": false}));
         let _ = self.bridge.call(json!({"op":"syncServiceStart", "title": service_title.clone(), "total": total}));
         let notify_bridge = self.bridge.clone();
         let notify_title = service_title;
+        let album_name = name.to_string();
+        let heartbeat = Arc::new(std::sync::Mutex::new(Instant::now()));
         let notify_sample = Arc::new(std::sync::Mutex::new(NotifySample::default()));
         let progress = Arc::new(SyncProgress::default());
         let worker_progress = progress.clone();
@@ -850,6 +894,24 @@ impl App {
                             "speed": rate
                         }));
                     }
+                    // A line a minute: if the run dies silently, the log's last line says when it
+                    // was still alive and what it was doing.
+                    if let Ok(mut last) = heartbeat.lock()
+                        && last.elapsed() >= Duration::from_secs(60)
+                    {
+                        *last = Instant::now();
+                        log_sync(
+                            &log,
+                            &format!(
+                                "alive \"{album_name}\": {}/{} file(s), {} / {} bytes, stage {}",
+                                p.files,
+                                p.total_files,
+                                size_text(p.completed_bytes),
+                                size_text(p.total_bytes),
+                                p.stage
+                            ),
+                        );
+                    }
                 };
                 let retry_title = notify_title.strip_prefix("Syncing ").map(|name| format!("Retrying {name}")).unwrap_or_else(|| "Retrying".into());
                 let mut attempt = 0u32;
@@ -879,10 +941,24 @@ impl App {
                                 "speed": 0
                             }));
                             // First retry after 1s, then 2s, 3s... capped at 30s.
+                            log_sync(&log, &format!("retry {attempt} for \"{album_name}\": {e}"));
                             std::thread::sleep(Duration::from_secs((attempt as u64).min(30)));
                         }
                     }
                 };
+                match &result {
+                    Ok(done) => log_sync(
+                        &log,
+                        &format!(
+                            "done \"{album_name}\": {} file(s), {} bytes, {} skipped",
+                            done.files,
+                            size_text(done.bytes),
+                            done.skipped.len()
+                        ),
+                    ),
+                    Err(e) if e == lightcraft_engine::destinations::PAUSED => log_sync(&log, &format!("paused \"{album_name}\"")),
+                    Err(e) => log_sync(&log, &format!("failed \"{album_name}\": {e}")),
+                }
                 let _ = service_stop.call(json!({"op":"syncServiceStop"}));
                 let _ = tx.send(SyncOutcome { album: id, result });
             })
@@ -1328,10 +1404,12 @@ impl App {
                             }
                         }
                         "save" => {
+                            log_sync(&self.sync_log_path(), "app paused (screen off or background)");
                             if let Err(e) = self.save() {
                                 self.inner.toast_error(ctx, e);
                             }
                         }
+                        "resume" => log_sync(&self.sync_log_path(), "app resumed"),
                         "memory" => {
                             self.inner.session.media.clear_sources();
                             // the AI model holds several GB; load it again on the next selection
@@ -1692,6 +1770,7 @@ impl eframe::App for App {
             let roots = self.ugreen_ui.roots.clone();
             let mut root_kind = self.ugreen.root_type();
             let mut refresh_roots = false;
+            let mut request_exempt = false;
             let mut connect = false;
             let mut disconnect = false;
             let mut chosen: Option<String> = None;
@@ -1761,6 +1840,38 @@ impl eframe::App for App {
                     }
                 }
                 ui.label(format!("Photos read from the NAS this session: {reads} ({} total)", size_text(bytes)));
+                ui.separator();
+                match self.battery_exempt {
+                    Some(true) => {
+                        ui.label("Background sync: allowed (this app is exempt from battery optimization).");
+                    }
+                    Some(false) => {
+                        ui.colored_label(egui::Color32::LIGHT_RED, "Android can stop the sync after the screen locks.");
+                        if ui.button("Allow background sync").clicked() {
+                            request_exempt = true;
+                        }
+                    }
+                    None => {
+                        ui.label("Background sync: battery exemption unknown.");
+                        if ui.button("Check background sync").clicked() {
+                            request_exempt = true;
+                        }
+                    }
+                }
+                ui.collapsing("Sync log", |ui| {
+                    let text = self.sync_log_path().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+                    if text.is_empty() {
+                        ui.label("No sync has run in this library yet.");
+                        return;
+                    }
+                    let body = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+                    if ui.button("Copy log").clicked() {
+                        ui.ctx().copy_text(body.clone());
+                    }
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(body).monospace().size(10.0)).wrap());
+                    });
+                });
                 ui.horizontal(|ui| {
                     ui.label("Root type:");
                     ui.selectable_value(&mut root_kind, 3, "Shared");
@@ -1784,6 +1895,11 @@ impl eframe::App for App {
             }
             if refresh_roots && let Ok(roots) = self.ugreen.roots() {
                 self.ugreen_ui.roots = roots;
+            }
+            if request_exempt
+                && let Ok(value) = self.bridge.call(json!({"op":"batteryExempt","request": true}))
+            {
+                self.battery_exempt = value.get("value").and_then(Value::as_bool);
             }
             if let Some(path) = chosen {
                 self.ugreen_ui.folder = path;

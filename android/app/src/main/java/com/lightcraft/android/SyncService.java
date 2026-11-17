@@ -69,11 +69,23 @@ public final class SyncService extends Service {
     private long completed = 0;
     private long total = 0;
     private double speed = 0;
+    /** Re-acquires the wake lock on a timer: the system can drop it (timeout, doze) while the
+     *  Rust worker keeps running, and the sync must not lose the CPU mid-album. */
+    private final android.os.Handler keepalive = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable keepaliveTick = new Runnable() {
+        @Override public void run() {
+            if (ACTIVE.get() > 0) {
+                if (!PAUSED.get()) acquireLocks();
+                keepalive.postDelayed(this, 5L * 60L * 1000L);
+            }
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
         INSTANCE = this;
         acquireLocks();
+        keepalive.postDelayed(keepaliveTick, 5L * 60L * 1000L);
     }
 
     private void acquireLocks() {
@@ -180,6 +192,7 @@ public final class SyncService extends Service {
     }
 
     @Override public void onDestroy() {
+        keepalive.removeCallbacks(keepaliveTick);
         releaseLocks();
         INSTANCE = null;
         super.onDestroy();

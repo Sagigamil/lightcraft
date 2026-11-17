@@ -72,7 +72,8 @@ public final class MainActivity extends NativeActivity {
         addContentView(imeView, new android.view.ViewGroup.LayoutParams(1, 1));
         imeView.requestFocus();
     }
-    @Override protected void onPause() { event("save", ""); super.onPause(); }
+    @Override public void onPause() { event("save", ""); super.onPause(); }
+    @Override public void onResume() { super.onResume(); event("resume", ""); }
     @Override public void onTrimMemory(int level) { super.onTrimMemory(level); event("memory", Integer.toString(level)); }
     @Override public void onBackPressed() { event("back", ""); }
 
@@ -550,6 +551,23 @@ public final class MainActivity extends NativeActivity {
                     event("destination", source); break;
                 }
                 case "exportExists": r.put("exists", findExport(q.getString("name")) != null); break;
+                // Battery-optimization exemption: without it several OEM builds stop the sync
+                // service not long after the screen locks. `request` opens the system dialog.
+                case "batteryExempt": {
+                    android.os.PowerManager power = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                    boolean ignoring = power != null && power.isIgnoringBatteryOptimizations(getPackageName());
+                    if (!ignoring && q.optBoolean("request", false)) {
+                        try {
+                            Intent intent = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:" + getPackageName()));
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(intent);
+                        } catch (RuntimeException e) {
+                            // Some builds refuse the intent; the settings row still reports the state.
+                        }
+                    }
+                    r.put("value", ignoring); break;
+                }
                 case "refresh": {
                     recursive = q.optBoolean("recursive");
                     String root = prefs.getString("source", ""); if (!root.isEmpty()) scan(Uri.parse(root), -1); break;
