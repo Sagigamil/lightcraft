@@ -14,6 +14,12 @@ pub trait DestinationStorage: Send + Sync {
     fn list(&self, path: &str) -> Result<Vec<String>>;
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>>;
     fn write_new(&mut self, path: &str, source: &mut dyn Read) -> Result<()>;
+    /// [`write_new`] for a path the caller's destination listing says is not there. The default
+    /// probes like `write_new`; a network backend can skip its existence request, which costs a
+    /// listing of the whole folder for every object.
+    fn write_new_absent(&mut self, path: &str, source: &mut dyn Read) -> Result<()> {
+        self.write_new(path, source)
+    }
     /// Create any fixed directories this backend needs before parallel writers start. Doing this
     /// once avoids two workers racing to create the same folder (UGOS answers 1327).
     fn prepare(&mut self) -> Result<()> {
@@ -215,16 +221,24 @@ fn recover_root(storage: &dyn DestinationStorage) -> Result<Option<Head>> {
     }
 }
 
+/// Write an object the caller's destination listing says is not there, without reading it back.
+/// The publish step re-checks the whole object set (one listing per folder) before committing, so a
+/// new photo costs the upload itself rather than an upload plus a full download over the link.
+pub fn write_absent(storage: &mut dyn DestinationStorage, path: &str, bytes: &[u8]) -> Result<()> {
+    validate_path(path)?;
+    storage.write_new_absent(path, &mut Cursor::new(bytes))
+}
 pub fn verify_assets(storage: &dyn DestinationStorage, manifest: &Manifest) -> Result<()> {
     manifest.validate()?;
+    // One listing per folder: asking for each object's size separately costs a request (a whole
+    // folder listing) per photo on a network destination.
+    let mut folders: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for p in &manifest.photos {
-        // An original's path carries its content hash, so when the backend reports exactly the
-        // expected size the object is the copy this commit names. Reading every original back
-        // here turned each resumed sync into a full download of the album over the link; the
-        // edit documents below are small and still checked byte for byte.
-        if storage.size_of(&p.original_path)? != Some(p.byte_size)
-            && hash_stream(storage.read(&p.original_path)?.as_mut())? != (p.byte_size, p.sha256.clone())
-        {
+        let known_size = folder_size(storage, &mut folders, &p.original_path);
+        // An original's path carries its content hash, so an object of exactly the expected size is
+        // the copy this commit names. Without a listing (or a different size) read it back.
+        let size_ok = known_size == Some(p.byte_size);
+        if !size_ok && hash_stream(storage.read(&p.original_path)?.as_mut())? != (p.byte_size, p.sha256.clone()) {
             return Err(Error::Checksum(p.original_path.clone()));
         }
         let data = read_metadata(storage, &p.edit_path)?;
@@ -235,6 +249,15 @@ pub fn verify_assets(storage: &dyn DestinationStorage, manifest: &Manifest) -> R
         doc.validate(&p.id)?;
     }
     Ok(())
+}
+
+/// Size of `path` from a cached listing of its folder, when the backend reports sizes there.
+fn folder_size(storage: &dyn DestinationStorage, folders: &mut BTreeMap<String, BTreeMap<String, u64>>, path: &str) -> Option<u64> {
+    let (dir, name) = path.rsplit_once('/')?;
+    let listing = folders
+        .entry(dir.to_string())
+        .or_insert_with(|| storage.list_sized(dir).map(|entries| entries.into_iter().filter(|(_, size)| *size > 0).collect()).unwrap_or_default());
+    listing.get(name).copied()
 }
 pub fn publish(storage: &mut dyn DestinationStorage, manifest: &Manifest, parent: Option<&str>) -> Result<Head> {
     verify_assets(storage, manifest)?;

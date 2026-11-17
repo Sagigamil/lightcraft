@@ -115,6 +115,10 @@ public final class SyncService extends Service {
 
     /** Update the ongoing notification without touching the service lifetime. */
     static void update(Context context, String title, long completed, long total, double speed) {
+        // The partial wake lock is acquired with a timeout; a long album outlives it, so refresh it
+        // with the progress updates (the CPU must not sleep in the middle of a sync).
+        SyncService service = INSTANCE;
+        if (service != null && !PAUSED.get()) service.acquireLocks();
         NotificationManager manager = (NotificationManager) context.getSystemService(NOTIFICATION_SERVICE);
         if (manager == null) return;
         manager.notify(NOTIFICATION_ID, build(context, title, completed, total, speed));

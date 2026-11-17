@@ -556,45 +556,49 @@ fn an_unreadable_original_is_skipped_and_kept_visible() {
     assert!(s.photo_on_destination(missing));
 }
 
+/// A backend that refuses to read uploaded originals again, so a test can prove a run never
+/// re-downloads a copy it already verified.
+struct StrictStorage(MemoryStorage);
+impl DestinationStorage for StrictStorage {
+    fn list(&self, path: &str) -> std::result::Result<Vec<String>, destination::Error> {
+        self.0.list(path)
+    }
+    fn list_sized(&self, path: &str) -> std::result::Result<Vec<(String, u64)>, destination::Error> {
+        self.0.list_sized(path)
+    }
+    fn size_of(&self, path: &str) -> std::result::Result<Option<u64>, destination::Error> {
+        self.0.size_of(path)
+    }
+    fn read(&self, path: &str) -> std::result::Result<Box<dyn Read + Send>, destination::Error> {
+        if path.starts_with("originals/") {
+            return Err(destination::Error::Invalid(format!("{path} must not be read again")));
+        }
+        self.0.read(path)
+    }
+    fn write_new(&mut self, path: &str, source: &mut dyn Read) -> std::result::Result<(), destination::Error> {
+        self.0.write_new(path, source)
+    }
+}
+
+/// The same memory backend with no readable sources and unreadable originals.
+struct StrictIo(Memory);
+impl DestinationIo for StrictIo {
+    fn storage(&self, _: DestinationKind, _: &str, _: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
+        Ok(Box::new(StrictStorage(MemoryStorage { memory: self.0.clone() })))
+    }
+    fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+        Err(format!("{path}: the card is gone"))
+    }
+    fn uri_for(&self, _: DestinationKind, _: &str, _: &str, _: &str) -> std::result::Result<String, String> {
+        Err("no copy".into())
+    }
+}
+
 /// A resumed sync does not read the photos (or their destination copies) an earlier run already
 /// uploaded and verified: with the sources gone and every read of an uploaded object failing, the
 /// second sync still succeeds and publishes a new commit.
 #[test]
 fn a_resumed_sync_skips_photos_it_already_verified() {
-    struct Strict(MemoryStorage);
-    impl DestinationStorage for Strict {
-        fn list(&self, path: &str) -> std::result::Result<Vec<String>, destination::Error> {
-            self.0.list(path)
-        }
-        fn list_sized(&self, path: &str) -> std::result::Result<Vec<(String, u64)>, destination::Error> {
-            self.0.list_sized(path)
-        }
-        fn size_of(&self, path: &str) -> std::result::Result<Option<u64>, destination::Error> {
-            self.0.size_of(path)
-        }
-        fn read(&self, path: &str) -> std::result::Result<Box<dyn Read + Send>, destination::Error> {
-            if path.starts_with("originals/") {
-                return Err(destination::Error::Invalid(format!("{path} must not be read again")));
-            }
-            self.0.read(path)
-        }
-        fn write_new(&mut self, path: &str, source: &mut dyn Read) -> std::result::Result<(), destination::Error> {
-            self.0.write_new(path, source)
-        }
-    }
-    struct StrictIo(Memory);
-    impl DestinationIo for StrictIo {
-        fn storage(&self, _: DestinationKind, _: &str, _: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
-            Ok(Box::new(Strict(MemoryStorage { memory: self.0.clone() })))
-        }
-        fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
-            Err(format!("{path}: the card is gone"))
-        }
-        fn uri_for(&self, _: DestinationKind, _: &str, _: &str, _: &str) -> std::result::Result<String, String> {
-            Err("no copy".into())
-        }
-    }
-
     let memory = Memory::default();
     let album = AlbumId(90_020);
     let mut s =
@@ -613,6 +617,28 @@ fn a_resumed_sync_skips_photos_it_already_verified() {
     assert_eq!(again["skipped"], json!([]), "{again}");
     assert_eq!(again["revision"], 2, "a new commit is still published: {again}");
     assert_eq!(status(&s, album)["dot"], "green");
+}
+
+/// The host retries the same job object after a transport failure. A retry continues from the
+/// photos the failed attempt verified instead of reading the album again from photo 0.
+#[test]
+fn a_retried_job_continues_where_it_stopped() {
+    let memory = Memory::default();
+    let album = AlbumId(90_060);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(90_061), "content://source/a", b"a"), (PhotoId(90_062), "content://source/b", b"b")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Retry"})).unwrap();
+    let job = s.destination_job(album).unwrap();
+    let io = s.destination_io.clone().unwrap();
+    job.run_with_progress(&io, &|_| {}).unwrap();
+    assert_eq!(job.verified.lock().unwrap().len(), 2, "the attempt remembers what it verified");
+
+    // Second attempt on the same job: no sources, no original may be read.
+    memory.sources.lock().unwrap().clear();
+    memory.uris.lock().unwrap().clear();
+    let strict: Arc<dyn DestinationIo> = Arc::new(StrictIo(memory.clone()));
+    let again = job.run_with_progress(&strict, &|_| {}).unwrap();
+    assert_eq!(again.files, 2, "the retry finished from the verified bindings");
+    assert_eq!(again.skipped.len(), 0);
 }
 
 /// Skipping is only for objects that are still there: one removed from the destination is uploaded
@@ -701,6 +727,64 @@ fn a_pause_survives_reopening_the_library() {
     let resumed = s.execute("destination.sync", &json!({"id": album.0, "resume": true})).unwrap();
     assert_eq!(resumed["dot"], "green");
     assert_eq!(status(&s, album)["paused"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that Android kills leaves its verified bindings in a checkpoint beside the catalog: the
+/// reopened library still shows those photos on the cloud, and the next attempt resumes from them
+/// instead of starting at photo 0.
+#[test]
+fn an_interrupted_run_resumes_from_its_checkpoint() {
+    let memory = Memory::default();
+    let album = AlbumId(90_080);
+    let photo = PhotoId(90_081);
+    let dir = std::env::temp_dir().join(format!("lc-dest-checkpoint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    s.execute_fn("test.setup", |s| {
+        let path = "content://source/checkpoint";
+        memory.put_source(path, b"checkpoint");
+        let mut p = Photo::new(photo, Source::File { path: path.into() }, "checkpoint.jpg", "JPEG", 8, 8, "2026-11-15");
+        p.file_size = 10;
+        s.commit(
+            "Add",
+            Op::Batch {
+                ops: vec![
+                    Op::AddPhoto { photo: Box::new(p) },
+                    Op::AddAlbum { album: Album::new(album, "Checkpoint") },
+                    Op::SetAlbumPhotos { id: album, photos: vec![photo] },
+                ],
+            },
+        )?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Checkpoint"})).unwrap();
+
+    let job = s.destination_job(album).unwrap();
+    let checkpoint = job.checkpoint.clone().expect("a library on disk has a checkpoint path");
+    let io = s.destination_io.clone().unwrap();
+    let synced = job.run_with_progress(&io, &|_| {}).unwrap();
+    assert_eq!(synced.files, 1);
+    // The worker saves this while it runs; here the process is killed before the job is applied.
+    write_checkpoint(&checkpoint, album, &job.verified.lock().unwrap().clone());
+    s.destination_photos.clear();
+    s.rebuild_destination_photos();
+    assert!(s.photo_on_destination(photo), "the checkpoint keeps the cloud badge");
+
+    // Reopening the library keeps the badge, and the next attempt resumes from the checkpoint.
+    s.open_library(&dir, false).unwrap();
+    s.set_destination_io(Arc::new(MemoryIo { memory: memory.clone() }));
+    assert!(s.photo_on_destination(photo), "the reopened index reads the checkpoint");
+    memory.sources.lock().unwrap().clear();
+    memory.uris.lock().unwrap().clear();
+    let resumed = s.destination_job(album).unwrap();
+    assert_eq!(resumed.verified.lock().unwrap().len(), 1, "a new attempt starts from the checkpoint");
+    let strict: Arc<dyn DestinationIo> = Arc::new(StrictIo(memory.clone()));
+    let done = resumed.run_with_progress(&strict, &|_| {}).unwrap();
+    assert_eq!(done.files, 1, "the restarted sync finished without the local originals");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

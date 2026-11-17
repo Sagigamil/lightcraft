@@ -15,6 +15,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Shared upload gate: at most `limit` photos are processed at once across every album job. Each
 /// running job gets a fair share `limit / jobs` so one huge album cannot starve a small one.
@@ -524,6 +525,43 @@ pub struct DestinationStatus {
     pub last_sync: Option<String>,
 }
 
+/// A running job's verified bindings, saved beside the catalog. Android can kill the app while a
+/// long sync runs (screen off, low memory); the next attempt then starts from this checkpoint
+/// instead of photo 0, and the cloud badges survive the restart.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct JobCheckpoint {
+    album: u64,
+    photos: Vec<BoundPhoto>,
+}
+
+fn checkpoint_path(dir: &Path, album: AlbumId) -> PathBuf {
+    dir.join(format!("destination-progress-{}.json", album.0))
+}
+
+/// Bindings a previous attempt of this album saved before it was interrupted.
+fn load_checkpoint(dir: Option<&Path>, album: AlbumId) -> Vec<BoundPhoto> {
+    let Some(dir) = dir else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(checkpoint_path(dir, album)) else { return Vec::new() };
+    serde_json::from_slice::<JobCheckpoint>(&bytes).map(|checkpoint| checkpoint.photos).unwrap_or_default()
+}
+
+fn write_checkpoint(path: &Path, album: AlbumId, photos: &[BoundPhoto]) {
+    let Ok(body) = serde_json::to_vec(&JobCheckpoint { album: album.0, photos: photos.to_vec() }) else { return };
+    let temporary = path.with_extension("json.tmp");
+    if std::fs::write(&temporary, &body).is_ok() && std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+/// Drop an album's checkpoint: its bindings are part of the committed record now (or the album is
+/// gone).
+pub(crate) fn clear_checkpoint(dir: Option<&Path>, album: AlbumId) {
+    if let Some(dir) = dir {
+        let _ = std::fs::remove_file(checkpoint_path(dir, album));
+    }
+}
+
 /// A detached sync snapshot: enough to copy and verify an album on a worker thread without
 /// touching [`Session`]. Build it on the UI thread with [`Session::destination_job`], run it with
 /// the host's [`DestinationIo`], then apply the result with [`Session::destination_apply`].
@@ -539,6 +577,13 @@ pub struct DestinationJob {
     pub copies: BTreeMap<PhotoId, String>,
     pub photos: Vec<Photo>,
     pub now: String,
+    /// Bindings this job verified before a failed attempt. The host retries the same job object
+    /// after a transport error, so a retry continues from here instead of re-reading every photo
+    /// it already uploaded (which made a flaky link restart the album from photo 0 every time).
+    pub verified: Arc<Mutex<Vec<BoundPhoto>>>,
+    /// Where the run saves [`Self::verified`] so a restarted process resumes instead of starting
+    /// over. `None` when the session has no library on disk (in-memory catalogs, tests).
+    pub checkpoint: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -634,6 +679,8 @@ impl DestinationJob {
         // Photos whose original could not be read from any source. One lost file must not stop the
         // album: record it, keep the rest syncing, and let the UI mark it red.
         let skipped: Mutex<Vec<(usize, PhotoId)>> = Mutex::new(Vec::new());
+        // Write the resume checkpoint at most this often: it grows with the album.
+        let checkpointed = Mutex::new(Instant::now());
         // One photo's outcome. A missing original is a per-photo skip; anything else fails the job
         // (transport and checksum errors are retried by the host, the rest need the user).
         enum Stage {
@@ -688,20 +735,35 @@ impl DestinationJob {
                                 stage,
                             })
                         };
-                        let outcome = sync_photo(
-                            io,
-                            photo,
-                            record.photos.iter().find(|b| b.catalog_id == photo.id),
-                            &record,
-                            &self.copies,
-                            storage.as_mut(),
-                            &present,
-                            &stage,
-                        )
-                        .map(|synced| match synced {
-                            Some((bound, portable)) => Stage::Synced(bound, portable),
-                            None => Stage::Unreadable,
-                        });
+                        // The committed binding, else one this job verified in an earlier attempt.
+                        let old = record
+                            .photos
+                            .iter()
+                            .find(|b| b.catalog_id == photo.id)
+                            .cloned()
+                            .or_else(|| self.verified.lock().ok().and_then(|list| list.iter().find(|b| b.catalog_id == photo.id).cloned()));
+                        let outcome =
+                            sync_photo(io, photo, old.as_ref(), &record, &self.copies, storage.as_mut(), &present, &stage).map(
+                                |synced| match synced {
+                                    Some((bound, portable)) => Stage::Synced(bound, portable),
+                                    None => Stage::Unreadable,
+                                },
+                            );
+                        if let Ok(Stage::Synced(bound, _)) = &outcome
+                            && let Ok(mut list) = self.verified.lock()
+                        {
+                            list.retain(|b| b.catalog_id != bound.catalog_id);
+                            list.push(bound.clone());
+                            // A long album must survive the app being killed: save what is verified,
+                            // at most every ten seconds (the file grows with the album).
+                            if let Some(path) = &self.checkpoint
+                                && let Ok(mut last) = checkpointed.lock()
+                                && last.elapsed() >= Duration::from_secs(10)
+                            {
+                                *last = Instant::now();
+                                write_checkpoint(path, self.album, &list);
+                            }
+                        }
                         match outcome {
                             Ok(Stage::Synced(bound, portable)) => {
                                 mark_uploaded_in_run(photo.id);
@@ -732,6 +794,11 @@ impl DestinationJob {
             }
         });
         if let Some(e) = failure.into_inner().unwrap_or(None) {
+            // Keep the attempt's verified bindings (and their saved checkpoint): the retry — in this
+            // process or after a restart — resumes from them.
+            if let (Some(path), Ok(list)) = (&self.checkpoint, self.verified.lock()) {
+                write_checkpoint(path, self.album, &list);
+            }
             return Err(e);
         }
         drop(job_guard);
@@ -934,6 +1001,24 @@ impl Session {
         self.destination_photos =
             self.destinations.records.iter().flat_map(|r| r.photos.iter().filter(|b| !b.original_path.is_empty()).map(|b| b.catalog_id)).collect();
         self.destination_unreadable = self.destinations.records.iter().flat_map(|r| r.unreadable.iter().copied()).collect();
+        // A run that was interrupted (Android killed the app, or the user closed it) left its
+        // verified bindings in a checkpoint beside the catalog: those photos are on the
+        // destination, so their cloud badge and the storage filter must not forget them.
+        if let Some(dir) = self.library.as_ref().map(|library| library.dir.clone())
+            && let Ok(entries) = std::fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("destination-progress-") || !name.ends_with(".json") {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(entry.path())
+                    && let Ok(checkpoint) = serde_json::from_slice::<JobCheckpoint>(&bytes)
+                {
+                    self.destination_photos.extend(checkpoint.photos.iter().filter(|b| !b.original_path.is_empty()).map(|b| b.catalog_id));
+                }
+            }
+        }
         self.destination_revision = self.destination_revision.wrapping_add(1);
     }
 
@@ -1060,6 +1145,9 @@ impl Session {
                     r.ledger.verified_revision = None;
                     r.ledger.committed_token = None;
                     r.verified_fingerprint = None;
+                    // A different folder: an interrupted attempt's checkpoint names objects in the
+                    // old one.
+                    clear_checkpoint(self.library.as_ref().map(|library| library.dir.as_path()), id);
                 }
                 r
             }
@@ -1182,6 +1270,10 @@ impl Session {
             copies,
             photos,
             now: (self.clock)(),
+            // An interrupted attempt leaves its verified bindings next to the catalog: pick them up
+            // so a restart (or Android killing the process) continues instead of starting over.
+            verified: Arc::new(Mutex::new(load_checkpoint(self.library.as_ref().map(|library| library.dir.as_path()), id))),
+            checkpoint: self.library.as_ref().map(|library| checkpoint_path(&library.dir, id)),
         })
     }
 
@@ -1201,8 +1293,10 @@ impl Session {
                 ops.push(Op::SetFallback { id: bound.catalog_id, source: Some(Source::File { path: uri }) });
             }
         }
-        // The committed bindings now answer for these photos; drop this run's provisional marks.
+        // The committed bindings now answer for these photos; drop this run's provisional marks
+        // and its resume checkpoint (the record is the durable answer from here on).
         clear_uploaded_in_run(record.photos.iter().map(|bound| bound.catalog_id));
+        clear_checkpoint(self.library.as_ref().map(|library| library.dir.as_path()), id);
         if !ops.is_empty() {
             self.commit("Sync Album to Destination", Op::Batch { ops })?;
         }
@@ -1262,6 +1356,7 @@ impl Session {
             return;
         };
         clear_uploaded_in_run(record.photos.iter().map(|bound| bound.catalog_id));
+        clear_checkpoint(self.library.as_ref().map(|library| library.dir.as_path()), id);
         self.destinations.remove(id);
         self.rebuild_destination_photos();
         set_album_paused(id.0, false);
@@ -1495,6 +1590,21 @@ fn portable_of(photo: &Photo, bound: &BoundPhoto) -> PortablePhoto {
     }
 }
 
+/// Write one destination object. A path this job's listing does not know is uploaded straight: no
+/// existence probe and no readback, because the publish step re-checks the whole set. A path that
+/// is already there is kept when its size matches and replaced otherwise.
+fn write_object(storage: &mut dyn DestinationStorage, present: &BTreeMap<String, u64>, path: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+    if present.contains_key(path) {
+        return destination::write_verified(storage, path, bytes).map_err(|e| e.to_string());
+    }
+    match destination::write_absent(storage, path, bytes) {
+        Ok(()) => Ok(()),
+        // The listing was stale or another worker got there first: fall back to the careful path.
+        Err(destination::Error::Conflict(_)) => destination::write_verified(storage, path, bytes).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Read one photo, upload and verify its original and edit document. `old` is the album's committed
 /// binding; when it is still current the photo is skipped entirely (`present` is the destination
 /// listing that re-checks those objects). `None` means no readable original, which the caller
@@ -1546,13 +1656,13 @@ fn sync_photo(
         bound.sha256 = hash;
         bound.byte_size = size;
     }
-    destination::write_verified(storage, &bound.original_path, &bytes).map_err(|e| e.to_string())?;
+    write_object(storage, present, &bound.original_path, &bytes)?;
     // The small unedited image for the grid (the app renders the current edits on top of it). It
     // is content-addressed by the original, so an edit never rewrites or re-uploads it; without
     // it the reader falls back to the original.
     if let Some(thumb_path) = destination::thumb_path_for(&bound.original_path)
         && let Some(thumb) = crate::files::destination_thumb(&bytes, 512)
-        && let Err(e) = destination::write_verified(storage, &thumb_path, &thumb)
+        && let Err(e) = write_object(storage, present, &thumb_path, &thumb)
     {
         // A thumbnail is a cache: never fail an otherwise verified photo.
         log::warn!("destination: thumbnail {thumb_path}: {e}");
@@ -1580,7 +1690,7 @@ fn sync_photo(
     }
     let doc = EditDocument { revision: bound.edit_revision, base_revision: bound.edit_revision.saturating_sub(1), ..edit };
     let edit_bytes = serde_json::to_vec_pretty(&doc).map_err(|e| format!("edit document: {e}"))?;
-    destination::write_verified(storage, &bound.edit_path, &edit_bytes).map_err(|e| e.to_string())?;
+    write_object(storage, present, &bound.edit_path, &edit_bytes)?;
     bound.edit_sha256 = destination::sha256(&edit_bytes);
     let portable = portable_of(photo, &bound);
     Ok(Some((bound, portable)))

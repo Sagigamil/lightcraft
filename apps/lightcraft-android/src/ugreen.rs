@@ -388,6 +388,15 @@ impl DestinationStorage for UgreenStorage {
         source.read_to_end(&mut bytes)?;
         self.client.upload(&full, &bytes).map_err(|e| io_at("upload", e))
     }
+    /// The job's listing already said this path is absent: skip the existence probes (each one
+    /// lists the whole folder, twice for the two root types) and upload straight. `prepare` created
+    /// the folders the album needs, and the publish step re-checks every object's size before
+    /// committing.
+    fn write_new_absent(&mut self, path: &str, source: &mut dyn Read) -> Result<(), DestError> {
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes)?;
+        self.client.upload(&self.full(path), &bytes).map_err(|e| io_at("upload", e))
+    }
     fn remove(&mut self, path: &str) -> Result<(), DestError> {
         if !self.exists(path)? {
             return Err(DestError::Missing(path.into()));
@@ -401,8 +410,17 @@ impl DestinationStorage for UgreenStorage {
     }
     fn list_sized(&self, path: &str) -> Result<Vec<(String, u64)>, DestError> {
         let full = self.full(path);
-        let entries = self.client.list_dir(&full, 3).map_err(|e| io_at("list", e))?;
-        Ok(entries.into_iter().filter(|e| !e.is_dir).map(|e| (e.name, e.size)).collect())
+        // The album lives under one root type; try the configured one first, then the other (the
+        // same fallback `exists` makes, without paying for both on every call).
+        let other = if self.root_type == 3 { 4 } else { 3 };
+        for kind in [self.root_type, other] {
+            if let Ok(entries) = self.client.list_dir(&full, kind)
+                && !entries.is_empty()
+            {
+                return Ok(entries.into_iter().filter(|e| !e.is_dir).map(|e| (e.name, e.size)).collect());
+            }
+        }
+        Ok(Vec::new())
     }
 }
 

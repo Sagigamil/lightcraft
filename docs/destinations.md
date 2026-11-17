@@ -52,10 +52,21 @@ it at storage time; there is **no WebDAV or protocol fallback**.
    those are already uploaded and verified, so the run skips them and only
    checks that the objects are still on the destination (one listing per
    folder). A photo that changed, or whose object vanished, takes the full path.
-2. Streams it to a new destination object and reads it back to compute SHA-256.
-   An object that already exists at the same content-addressed path with the
-   expected size is reused instead of re-uploaded and re-read: the path carries
-   the content hash and a truncated write has a different size.
+   A retried job (the host retries after a transport error) also skips the
+   photos its failed attempt already verified, so a flaky link makes progress
+   instead of starting the album again from photo 0.
+   While a job runs it saves those verified bindings as
+   `destination-progress-<album>.json` beside the catalog (at most every ten
+   seconds). If Android kills the app — screen off, low memory, swiped away —
+   the next session reads the checkpoint: those photos keep their cloud badge,
+   and the next attempt resumes from them. The checkpoint is deleted when the
+   album commits, when its destination folder changes, or when the album is
+   deleted.
+2. Streams it to a new destination object. A path the job's folder listing says is
+   absent is written without an existence probe and without a readback: the
+   upload protocol confirms each 1 MiB slice, and step 4 re-checks the whole
+   object set (one listing per folder) before committing. A destination that
+   cannot report sizes still gets the full readback.
 3. Writes the photo's edit document under a new revision path when its portable
    state changed.
 4. Publishes a new manifest commit only after the manifest's originals are on
