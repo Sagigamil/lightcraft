@@ -12,23 +12,25 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// Checks whether a path exists (injectable: tests use a slow one).
-pub type ExistsProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Checks whether a path exists (injectable: tests use a slow one). `None` means the check itself
+/// failed (a provider error, a dropped bridge call): the file is neither known present nor known
+/// missing, and callers must keep assuming it is there.
+pub type ExistsProbe = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 /// Called (from the worker) when an answer changed, e.g. to repaint the UI.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// How long a cached answer is used before it is checked again (it is still returned meanwhile).
 pub const RECHECK: Duration = Duration::from_secs(15);
 
-fn fs_exists(path: &str) -> bool {
+fn fs_exists(path: &str) -> Option<bool> {
     // the browser build has no file system: its originals are always "there"
-    cfg!(target_arch = "wasm32") || std::path::Path::new(path).exists()
+    Some(cfg!(target_arch = "wasm32") || std::path::Path::new(path).exists())
 }
 
 #[derive(Default)]
 struct State {
-    /// path → (exists, when checked)
-    known: HashMap<String, (bool, std::time::Instant)>,
+    /// path → (answer, when checked). `None` = the last check failed (unknown).
+    known: HashMap<String, (Option<bool>, std::time::Instant)>,
     queue: VecDeque<String>,
     queued: HashSet<String>,
     worker: bool,
@@ -91,7 +93,7 @@ impl Availability {
     /// (`None` while unknown); unknown or stale answers are queued for the worker.
     pub fn exists(&self, path: &str) -> Option<bool> {
         let Some(wake) = &self.background else {
-            return Some((self.probe)(path));
+            return (self.probe)(path);
         };
         let mut st = lock(&self.state);
         let now = std::time::Instant::now();
@@ -103,10 +105,10 @@ impl Availability {
                 st.worker = true;
                 drop(st);
                 self.spawn_worker(wake.clone());
-                return cached.map(|c| c.0);
+                return cached.and_then(|c| c.0);
             }
         }
-        cached.map(|c| c.0)
+        cached.and_then(|c| c.0)
     }
 
     /// Known to be missing (unknown counts as present).
@@ -140,8 +142,12 @@ impl Availability {
                 let changed = {
                     let mut st = lock(&state);
                     st.queued.remove(&path);
-                    let prev = st.known.insert(path, (ok, std::time::Instant::now()));
-                    let changed = prev.map(|p| p.0) != Some(ok);
+                    let prev = st.known.get(&path).copied();
+                    // A failed check keeps the previous answer: one provider hiccup must not turn
+                    // a present original into "offline" (or a known-offline one into a slow retry).
+                    let answer = ok.or(prev.and_then(|p| p.0));
+                    st.known.insert(path, (answer, std::time::Instant::now()));
+                    let changed = prev.and_then(|p| p.0) != answer;
                     if changed {
                         st.generation += 1;
                     }
@@ -171,12 +177,21 @@ mod tests {
         let c = n.clone();
         a.set_probe(Arc::new(move |p| {
             c.fetch_add(1, Ordering::SeqCst);
-            p == "here"
+            Some(p == "here")
         }));
         assert_eq!(a.exists("here"), Some(true));
         assert_eq!(a.exists("gone"), Some(false));
         assert_eq!(a.exists("gone"), Some(false));
         assert_eq!(n.load(Ordering::SeqCst), 3, "every question is a fresh check");
+    }
+
+    #[test]
+    fn a_failed_check_is_unknown_not_missing() {
+        let mut a = Availability::default();
+        a.set_probe(Arc::new(|p| if p == "broken" { None } else { Some(true) }));
+        assert_eq!(a.exists("broken"), None, "a probe error proves nothing");
+        assert!(!a.is_offline("broken"), "and never counts as missing");
+        assert_eq!(a.exists("fine"), Some(true));
     }
 
     #[test]
@@ -190,7 +205,7 @@ mod tests {
                 c.fetch_add(1, Ordering::SeqCst);
             }
             std::thread::sleep(Duration::from_millis(200)); // a sleeping NAS
-            p == "here"
+            Some(p == "here")
         }));
         let woke = Arc::new(AtomicUsize::new(0));
         let w = woke.clone();

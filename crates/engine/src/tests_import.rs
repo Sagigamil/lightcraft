@@ -915,7 +915,7 @@ fn missing_photos_use_the_session_probe_for_android_documents() {
     s.commit("Add", Op::Batch { ops }).unwrap();
     let present = Arc::new(AtomicBool::new(true));
     let p = present.clone();
-    s.media.availability.set_probe(Arc::new(move |_| p.load(Ordering::SeqCst)));
+    s.media.availability.set_probe(Arc::new(move |_| Some(p.load(Ordering::SeqCst))));
     assert!(crate::cmd::missing::missing(&s).is_empty(), "the provider has every document");
     assert_eq!(s.execute("library.missing", &json!({})).unwrap().as_array().map(Vec::len), Some(0));
     s.execute("library.source", &json!({"kind": "missing"})).unwrap();

@@ -68,7 +68,8 @@ pub fn missing(s: &Session) -> Vec<(PhotoId, String)> {
         return Vec::new();
     }
     let exists = s.media.availability.probe();
-    missing_with(&s.catalog, |f| exists(f))
+    // A check that failed (`None`) proves nothing: only a confirmed miss makes a photo missing.
+    missing_with(&s.catalog, |f| exists(f).unwrap_or(true))
 }
 
 /// Whether photo `id` is in scope and its file is gone (the Missing Photos view checks only

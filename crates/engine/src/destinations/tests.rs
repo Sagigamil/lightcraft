@@ -429,7 +429,7 @@ fn the_storage_filter_selects_device_and_destination_photos() {
     })
     .unwrap();
     // one and three exist on this device, two was deleted
-    s.media.availability.set_probe(Arc::new(|path: &str| path != "content://source/two"));
+    s.media.availability.set_probe(Arc::new(|path: &str| Some(path != "content://source/two")));
     let sorted = |v: &[PhotoId]| {
         let mut v = v.to_vec();
         v.sort();
@@ -498,7 +498,7 @@ fn synced_photos_are_marked_on_destination_and_on_device() {
     s.execute("destination.sync", &json!({"id": album.0})).unwrap();
     assert!(s.photo_on_destination(photo));
 
-    s.media.availability.set_probe(Arc::new(|path: &str| path == "content://source/marks"));
+    s.media.availability.set_probe(Arc::new(|path: &str| Some(path == "content://source/marks")));
     let on_device = s.catalog.photo(photo).unwrap().clone();
     assert!(s.photo_on_device(&on_device));
     let mut nas = (*on_device).clone();
@@ -809,8 +809,15 @@ fn a_stale_photo_fallback_yields_to_the_viewed_albums_verified_copy() {
     .unwrap();
     s.source = crate::LibrarySource::Album(album);
     let job = s.render_job(photo, 64, 64, false, true).unwrap();
+    // The local original is tried first (a `content://` document is cheap to open, and the
+    // existence answer may be stale), but a failed read must land on the album's live copy —
+    // never on the stale single fallback.
     match &job.source {
-        crate::media::SourceRef::File { path, .. } => assert!(path.starts_with("mem://tree/Live/"), "{path}"),
+        crate::media::SourceRef::File { path, alternate, .. } => {
+            assert_eq!(path, "content://source/gone");
+            let (alternate, _) = alternate.as_ref().expect("the album's verified copy");
+            assert!(alternate.starts_with("mem://tree/Live/"), "{alternate}");
+        }
         _ => panic!("a file source expected"),
     }
 }

@@ -57,7 +57,9 @@ impl Bridge {
         // A document deleted behind the app's back can leave the provider's openInputStream
         // blocking on a dead pipe (the render worker then never finishes). Ask first: a missing
         // document is an immediate error, so the caller can use the destination copy instead.
-        if !self.exists(uri)? {
+        // Only a confirmed answer stops the read: a failed check (a provider hiccup, a dropped
+        // bridge call) must not make a local original unreadable.
+        if self.exists(uri).ok().flatten() == Some(false) {
             return Err(format!("{uri}: the file is gone"));
         }
         let reply = self.call(serde_json::json!({"op":"read", "uri":uri}))?;
@@ -67,11 +69,11 @@ impl Bridge {
         result
     }
 
-    /// Whether a SAF document still exists. A provider that throws (a deleted child) is reported
-    /// as an error, which callers treat like "gone".
-    fn exists(&self, uri: &str) -> Result<bool, String> {
+    /// Whether a SAF document still exists. `None` means the check itself failed (the caller then
+    /// tries the read instead of treating the document as gone).
+    fn exists(&self, uri: &str) -> Result<Option<bool>, String> {
         let reply = self.call(serde_json::json!({"op":"exists", "uri":uri}))?;
-        Ok(reply.get("exists").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        Ok(reply.get("exists").and_then(serde_json::Value::as_bool))
     }
 }
 

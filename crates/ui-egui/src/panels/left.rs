@@ -308,7 +308,10 @@ fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
             let missing = if cfg!(target_arch = "wasm32") {
                 0
             } else {
-                paths.iter().filter(|(path, fallback)| !exists(path) && !fallback.as_deref().is_some_and(|f| exists(f))).count()
+                paths
+                    .iter()
+                    .filter(|(path, fallback)| exists(path) == Some(false) && !fallback.as_deref().is_some_and(|f| exists(f) != Some(false)))
+                    .count()
             };
             n.store(missing, Relaxed);
             running.store(false, Relaxed);

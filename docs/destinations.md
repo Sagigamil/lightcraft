@@ -119,6 +119,21 @@ known to be offline; `Missing Photos` reports a photo only when **both** its
 source and fallback are gone. This is what makes an ejected SD card continue to
 work without rewriting the catalog's source paths.
 
+A render (grid tile, loupe, variant) always tries the photo's local original
+first and keeps the destination copy as its fallback; the copy is read only
+after the local read actually fails. An Android `content://` original is tried
+first even when the existence cache says it is gone: opening a missing document
+fails at once, and a stale or wrong answer (a provider that failed one check, a
+document that came back) must never make a render read the NAS while the file is
+on the device. A filesystem original that is known to be missing goes straight
+to the destination copy, so every thumbnail does not re-open a sleeping network
+share. A failed existence check is *unknown*, never "missing"; the last known
+answer is kept until a check succeeds.
+
+`Photo.fallback` is only a hint: with the originals deleted from the device the
+render reads the verified copy, and when the local file is back the next render
+uses it again without a resync.
+
 ## Android
 
 The Java bridge resolves a relative path below the persisted destination tree one

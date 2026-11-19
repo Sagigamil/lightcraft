@@ -410,42 +410,49 @@ impl MediaCache {
         if let Some(a) = self.get_source(p.id, level) {
             return SourceRef::Loaded(Box::new(a));
         }
-        // The verified destination copy stands in for an offline source (the SD card was ejected).
-        let origin = read_source(p, &self.availability);
+        // The verified destination copy stands in for an offline source (the SD card was ejected),
+        // but a local original that could still be there is always tried before it (see
+        // [`render_origin`]).
+        let origin = render_origin(p, &self.availability);
         // Procedural scenes have a nominal size: "full" is that size, not unbounded.
         let max_edge = level.max_edge().min(match (origin, level) {
             (Source::Demo { .. }, SourceLevel::Full) => p.width.max(p.height).max(1) as usize,
             _ => usize::MAX,
         });
+        // The original's smart preview, when the library has one: the render worker reads it only
+        // when the original and its destination copy both can't be read.
+        #[cfg(not(target_arch = "wasm32"))]
+        let smart = self.smart_dir.as_ref().map(|dir| dir.join(crate::smart::file_name(p)));
         // the original is offline and has no destination copy: its smart preview, when there is
         // one. Only cached answers are used here (no file-system call on the UI thread in the
         // app); an original not known to be offline is tried first and its smart preview is the
         // render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir)
+        if let (Source::File { path }, Some(sp)) = (&p.source, &smart)
             && p.fallback.is_none()
-        {
-            let sp = dir.join(crate::smart::file_name(p));
+            && self.availability.is_offline(path)
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
-            if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp };
-            }
-            let mut r = self.origin_ref(origin, max_edge);
-            if let SourceRef::File { fallback, .. } = &mut r {
-                *fallback = Some(sp);
-            }
-            return r;
+            && self.availability.exists(&sp.to_string_lossy()) == Some(true)
+        {
+            return SourceRef::Smart { path: sp.clone() };
         }
         let mut r = self.origin_ref(origin, max_edge);
-        // The destination is a last-resort read: a reachable local original is always preferred,
-        // and the verified destination copy is tried only when reading it fails. This is the case
-        // where the original is not yet *known* to be offline (the existence cache answers from
-        // the background worker), or was deleted behind the app's back.
-        if let (SourceRef::File { alternate, .. }, Some(Source::File { path })) = (&mut r, &p.fallback)
-            && origin == &p.source
-        {
-            *alternate = Some((path.clone(), self.file_loader.clone()));
+        #[allow(unused_variables)]
+        if let SourceRef::File { alternate, fallback, .. } = &mut r {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(sp) = smart {
+                *fallback = Some(sp);
+            }
+            // The destination is a last-resort read: a reachable local original is always
+            // preferred, and the verified destination copy is tried only when reading it fails.
+            // This is the case where the original is not yet *known* to be offline (the existence
+            // cache answers from the background worker), or was deleted behind the app's back.
+            if let Some(Source::File { path }) = &p.fallback
+                && origin == &p.source
+            {
+                *alternate = Some((path.clone(), self.file_loader.clone()));
+            }
         }
         r
     }
@@ -708,6 +715,25 @@ pub fn read_source<'a>(p: &'a Photo, availability: &crate::availability::Availab
     &p.source
 }
 
+/// Where to read a photo's original for a *render*: the local original is tried first whenever it
+/// could still be there, and the verified destination copy is the render worker's fallback.
+///
+/// A `content://` original (Android's Storage Access Framework) is always tried first, even when
+/// the existence cache says it is gone: opening a missing document fails at once, and a stale or
+/// wrong answer (a provider that failed one check, a document that came back) must never send a
+/// render over the network while the file is on the device. A filesystem original that is known to
+/// be missing does go straight to the destination copy: re-opening a sleeping network share for
+/// every tile is exactly what the availability cache exists to avoid.
+pub fn render_origin<'a>(p: &'a Photo, availability: &crate::availability::Availability) -> &'a Source {
+    if let (Source::File { path }, Some(fallback)) = (&p.source, &p.fallback)
+        && !path.starts_with("content://")
+        && availability.is_offline(path)
+    {
+        return fallback;
+    }
+    &p.source
+}
+
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
     match (&p.content_hash, &p.source) {
@@ -787,7 +813,7 @@ impl crate::Session {
         let Some(photo) = self.catalog.photo(id) else { return None };
         let p = self.with_destination_copy(photo);
         let level = SourceLevel::for_size(max_w.max(max_h));
-        let origin = read_source(&p, &self.media.availability).clone();
+        let origin = render_origin(&p, &self.media.availability).clone();
         let source = self.media.source_ref(&p, level);
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
@@ -861,7 +887,7 @@ impl crate::Session {
     /// hash, so a variant renders once; `key` is derived from the same hash, so a frontend can
     /// keep one texture per variant.
     pub fn variant_job(&mut self, id: PhotoId, settings: &DevelopSettings, edge: usize) -> Option<RenderJob> {
-        let p = self.catalog.photo(id)?.clone();
+        let p = self.with_destination_copy(self.catalog.photo(id)?);
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
         let source = self.media.source_ref(&p, level);
@@ -873,7 +899,7 @@ impl crate::Session {
             photo: id,
             level,
             source,
-            origin: p.source.clone(),
+            origin: crate::media::render_origin(&p, &self.media.availability).clone(),
             info: source_info(&p),
             settings: Arc::new(settings.clone()),
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
@@ -889,7 +915,7 @@ impl crate::Session {
     /// `edge` pixels across (≤ 512). The source level is the smallest that keeps the face sharp, up
     /// to the preview. Cached like [`Self::variant_job`], and `key` likewise follows the content.
     pub fn face_job(&mut self, id: PhotoId, face: lightcraft_geom::Rect, edge: usize) -> Option<RenderJob> {
-        let p = self.catalog.photo(id)?.clone();
+        let p = self.with_destination_copy(self.catalog.photo(id)?);
         // `face` is on the upright (EXIF-oriented) photo; the crop below is in the frame after the
         // user's Rotate Left/Right, so carry the box (and the photo's size) over to it.
         let orient = p.develop.orientation;
@@ -918,7 +944,7 @@ impl crate::Session {
             photo: id,
             level,
             source,
-            origin: p.source.clone(),
+            origin: crate::media::render_origin(&p, &self.media.availability).clone(),
             info: source_info(&p),
             settings: Arc::new(settings),
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
@@ -1211,6 +1237,46 @@ mod tests {
         p.fallback = Some(Source::File { path: "content://destination/2".into() });
         let image = s.media.source_ref(&p, SourceLevel::Thumb).load().unwrap();
         assert_eq!((image.width, image.height), (8, 8));
+    }
+
+    /// A SAF original is opened before its destination copy even when the existence cache says it
+    /// is gone: a provider that failed one check must never send a render over the network while
+    /// the file is on the device.
+    #[test]
+    fn a_local_saf_original_is_always_tried_before_the_destination_copy() {
+        let mut s = crate::Session::new();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c = calls.clone();
+        s.media.file_loader = Some(Arc::new(move |path, _| {
+            c.lock().unwrap().push(path.to_string());
+            if path == "content://source/local" { Ok((Rgb32f::new(8, 8), SourceInfo::default())) } else { Err(format!("{path}: offline")) }
+        }));
+        // The availability answer is (wrongly) "gone": the local file is still tried.
+        s.media.availability.set_probe(Arc::new(|_| Some(false)));
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "content://source/local".into() }, "a.jpg", "JPEG", 8, 8, "2026-11-15");
+        p.fallback = Some(Source::File { path: "ugreen://nas/album/originals/a.jpg".into() });
+        let image = s.media.source_ref(&p, SourceLevel::Thumb).load().unwrap();
+        assert_eq!((image.width, image.height), (8, 8));
+        assert_eq!(*calls.lock().unwrap(), ["content://source/local".to_string()], "the destination was never read");
+    }
+
+    /// A filesystem original known to be gone goes straight to its destination copy: every tile
+    /// must not re-open a sleeping network share to find that out again.
+    #[test]
+    fn a_filesystem_original_known_to_be_gone_reads_the_destination_first() {
+        let mut s = crate::Session::new();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c = calls.clone();
+        s.media.file_loader = Some(Arc::new(move |path, _| {
+            c.lock().unwrap().push(path.to_string());
+            if path == "content://destination/3" { Ok((Rgb32f::new(8, 8), SourceInfo::default())) } else { Err(format!("{path}: offline")) }
+        }));
+        s.media.availability.set_probe(Arc::new(|_| Some(false)));
+        let mut p = Photo::new(PhotoId(3), Source::File { path: "/mnt/sleeping-nas/IMG_0003.jpg".into() }, "c.jpg", "JPEG", 8, 8, "2026-11-15");
+        p.fallback = Some(Source::File { path: "content://destination/3".into() });
+        let image = s.media.source_ref(&p, SourceLevel::Thumb).load().unwrap();
+        assert_eq!((image.width, image.height), (8, 8));
+        assert_eq!(*calls.lock().unwrap(), ["content://destination/3".to_string()]);
     }
 
     #[test]

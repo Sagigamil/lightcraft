@@ -53,7 +53,7 @@ fn offline_library(calls: &Calls) -> Session {
     s.media.availability.set_probe(Arc::new(move |_| {
         c.record();
         std::thread::sleep(SLOW);
-        false
+        Some(false)
     }));
     s
 }

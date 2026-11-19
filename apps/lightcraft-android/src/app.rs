@@ -425,9 +425,11 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let u = ugreen.clone();
     session.media.availability.set_probe(Arc::new(move |uri| {
         if uri.starts_with("ugreen://") {
-            u.exists_uri(uri)
+            Some(u.exists_uri(uri))
         } else {
-            b.call(json!({"op":"exists", "uri":uri})).ok().and_then(|v| v.get("exists").and_then(Value::as_bool)).unwrap_or(false)
+            // A failed bridge call is "couldn't check", never "gone": the render worker and the
+            // grid must keep assuming a `content://` original is there and open it themselves.
+            b.call(json!({"op":"exists", "uri":uri})).ok().and_then(|v| v.get("exists").and_then(Value::as_bool))
         }
     }));
     // Destination-backed albums: SAF documents or UGREENlink, never a raw Path::exists or File read.
@@ -949,12 +951,7 @@ impl App {
                 match &result {
                     Ok(done) => log_sync(
                         &log,
-                        &format!(
-                            "done \"{album_name}\": {} file(s), {} bytes, {} skipped",
-                            done.files,
-                            size_text(done.bytes),
-                            done.skipped.len()
-                        ),
+                        &format!("done \"{album_name}\": {} file(s), {} bytes, {} skipped", done.files, size_text(done.bytes), done.skipped.len()),
                     ),
                     Err(e) if e == lightcraft_engine::destinations::PAUSED => log_sync(&log, &format!("paused \"{album_name}\"")),
                     Err(e) => log_sync(&log, &format!("failed \"{album_name}\": {e}")),
@@ -1896,9 +1893,7 @@ impl eframe::App for App {
             if refresh_roots && let Ok(roots) = self.ugreen.roots() {
                 self.ugreen_ui.roots = roots;
             }
-            if request_exempt
-                && let Ok(value) = self.bridge.call(json!({"op":"batteryExempt","request": true}))
-            {
+            if request_exempt && let Ok(value) = self.bridge.call(json!({"op":"batteryExempt","request": true})) {
                 self.battery_exempt = value.get("value").and_then(Value::as_bool);
             }
             if let Some(path) = chosen {
