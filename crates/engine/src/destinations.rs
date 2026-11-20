@@ -593,7 +593,7 @@ pub struct DestinationProgress {
     pub files: u64,
     pub total_files: u64,
     /// Coarse stage: 2 destination opened, 3 manifest read, 4 reading a photo, 5 photo read,
-    /// 6 original written, 7 edit written, 8 publishing, 9 done.
+    /// 6 original written, 7 edit written, 8 checking the whole copy and committing, 9 done.
     pub stage: u8,
 }
 
@@ -675,7 +675,7 @@ impl DestinationJob {
         let completed = AtomicU64::new(0);
         let files_done = AtomicU64::new(0);
         let failure: Mutex<Option<String>> = Mutex::new(None);
-        let finished: Mutex<Vec<(usize, BoundPhoto, PortablePhoto)>> = Mutex::new(Vec::new());
+        let finished: Mutex<Vec<(usize, BoundPhoto, PortablePhoto, Option<(String, String)>)>> = Mutex::new(Vec::new());
         // Photos whose original could not be read from any source. One lost file must not stop the
         // album: record it, keep the rest syncing, and let the UI mark it red.
         let skipped: Mutex<Vec<(usize, PhotoId)>> = Mutex::new(Vec::new());
@@ -684,7 +684,8 @@ impl DestinationJob {
         // One photo's outcome. A missing original is a per-photo skip; anything else fails the job
         // (transport and checksum errors are retried by the host, the rest need the user).
         enum Stage {
-            Synced(BoundPhoto, PortablePhoto),
+            /// The photo, and its edit document when this run can vouch for it (path, SHA-256).
+            Synced(BoundPhoto, PortablePhoto, Option<(String, String)>),
             Unreadable,
         }
         // Register this album so the shared gate reserves a fair share for it, and drop the
@@ -745,11 +746,11 @@ impl DestinationJob {
                         let outcome =
                             sync_photo(io, photo, old.as_ref(), &record, &self.copies, storage.as_mut(), &present, &stage).map(
                                 |synced| match synced {
-                                    Some((bound, portable)) => Stage::Synced(bound, portable),
+                                    Some((bound, portable, edit)) => Stage::Synced(bound, portable, edit),
                                     None => Stage::Unreadable,
                                 },
                             );
-                        if let Ok(Stage::Synced(bound, _)) = &outcome
+                        if let Ok(Stage::Synced(bound, _, _)) = &outcome
                             && let Ok(mut list) = self.verified.lock()
                         {
                             list.retain(|b| b.catalog_id != bound.catalog_id);
@@ -765,10 +766,10 @@ impl DestinationJob {
                             }
                         }
                         match outcome {
-                            Ok(Stage::Synced(bound, portable)) => {
+                            Ok(Stage::Synced(bound, portable, edit)) => {
                                 mark_uploaded_in_run(photo.id);
                                 if let Ok(mut list) = finished.lock() {
-                                    list.push((index, bound, portable));
+                                    list.push((index, bound, portable, edit));
                                 }
                                 let done_bytes = completed.fetch_add(photo.file_size, Ordering::Relaxed) + photo.file_size;
                                 let done_files = files_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -809,9 +810,16 @@ impl DestinationJob {
         let unreadable_names: Vec<String> = unreadable.iter().filter_map(|(index, _)| self.photos.get(*index).map(|p| p.file_name.clone())).collect();
         let unreadable_ids: Vec<PhotoId> = unreadable.iter().map(|(_, id)| *id).collect();
         let mut order = finished.into_inner().unwrap_or_default();
-        order.sort_by_key(|(index, _, _)| *index);
+        order.sort_by_key(|(index, _, _, _)| *index);
         let mut bounds = Vec::with_capacity(order.len());
-        for (_, bound, portable) in order {
+        // Edit documents this run can vouch for: it hashed the exact bytes it wrote, or the photo's
+        // committed binding is unchanged and its document is still listed on the destination. The
+        // publish step then does not download every document (one request per photo on UGREENlink).
+        let mut verified_edits = BTreeMap::new();
+        for (_, bound, portable, edit) in order {
+            if let Some((path, sha)) = edit {
+                verified_edits.insert(path, sha);
+            }
             bounds.push(bound);
             manifest.photos.push(portable);
         }
@@ -819,7 +827,7 @@ impl DestinationJob {
 
         progress(DestinationProgress { completed_bytes: total, total_bytes, files: bounds.len() as u64, total_files, stage: 8 });
         let parent = head.as_ref().map(|h| h.token.clone());
-        let published = destination::publish(storage.as_mut(), &manifest, parent.as_deref()).map_err(|e| e.to_string())?;
+        let published = destination::publish_with(storage.as_mut(), &manifest, parent.as_deref(), &verified_edits).map_err(|e| e.to_string())?;
         // `publish` may advance the revision when it repairs an interrupted bootstrap; the head is
         // authoritative for the ledger.
         manifest.revision = published.manifest.revision;
@@ -1618,7 +1626,7 @@ fn sync_photo(
     storage: &mut dyn DestinationStorage,
     present: &BTreeMap<String, u64>,
     stage: &dyn Fn(u8),
-) -> std::result::Result<Option<(BoundPhoto, PortablePhoto)>, String> {
+) -> std::result::Result<Option<(BoundPhoto, PortablePhoto, Option<(String, String)>)>, String> {
     let fingerprint = photo_fingerprint(photo);
     let mut bound = match old {
         Some(b) => b.clone(),
@@ -1637,7 +1645,10 @@ fn sync_photo(
     // Already uploaded and verified by an earlier run, and nothing about the photo changed since.
     if binding_is_current(&bound, fingerprint, present) {
         let portable = portable_of(photo, &bound);
-        return Ok(Some((bound, portable)));
+        // `binding_is_current` also required the edit document in the destination listing: the
+        // publish step does not have to download it again.
+        let edit = Some((bound.edit_path.clone(), bound.edit_sha256.clone()));
+        return Ok(Some((bound, portable, edit)));
     }
     stage(4);
     let bytes = match read_photo_bytes(io, photo, record, copies) {
@@ -1693,7 +1704,8 @@ fn sync_photo(
     write_object(storage, present, &bound.edit_path, &edit_bytes)?;
     bound.edit_sha256 = destination::sha256(&edit_bytes);
     let portable = portable_of(photo, &bound);
-    Ok(Some((bound, portable)))
+    // The document was written (and accepted) by this run from these exact bytes.
+    Ok(Some((bound.clone(), portable, Some((bound.edit_path, bound.edit_sha256)))))
 }
 
 /// Read the photo's original from its source, else from its verified destination fallback.

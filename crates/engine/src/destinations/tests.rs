@@ -13,6 +13,8 @@ struct Memory {
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     sources: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     uris: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// Every object read, in order (tests assert what a sync does not download again).
+    reads: Arc<Mutex<Vec<String>>>,
 }
 
 /// The worker retries transport, TLS, read/write and checksum failures with backoff, but stops for
@@ -83,6 +85,7 @@ impl DestinationStorage for MemoryStorage {
         Ok(names)
     }
     fn read(&self, path: &str) -> std::result::Result<Box<dyn Read + Send>, destination::Error> {
+        self.memory.reads.lock().unwrap().push(path.to_string());
         let bytes = self.memory.files().get(path).cloned().ok_or_else(|| destination::Error::Missing(path.into()))?;
         Ok(Box::new(Cursor::new(bytes)))
     }
@@ -786,6 +789,25 @@ fn an_interrupted_run_resumes_from_its_checkpoint() {
     let done = resumed.run_with_progress(&strict, &|_| {}).unwrap();
     assert_eq!(done.files, 1, "the restarted sync finished without the local originals");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An unchanged album is re-checked without downloading its edit documents: a publish used to read
+/// every document back after the upload had finished, which on a thousand-photo album over
+/// UGREENlink was thousands of requests at "100%" (one listing plus one download per photo).
+#[test]
+fn a_sync_that_rechecks_unchanged_photos_does_not_download_the_edit_documents() {
+    let memory = Memory::default();
+    let album = AlbumId(90_012);
+    let photo = PhotoId(90_012);
+    let mut s = session_with_album(&memory, album, &[(photo, "content://source/keep", b"keep")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Keep"})).unwrap();
+    s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    memory.reads.lock().unwrap().clear();
+    // Nothing changed: every photo is skipped, and its document is already verified.
+    let again = s.execute("destination.sync", &json!({"id": album.0})).unwrap();
+    assert_eq!(again["dot"], "green", "{again}");
+    let reads = memory.reads.lock().unwrap().clone();
+    assert!(!reads.iter().any(|path| path.starts_with("edits/")), "edit documents were downloaded again: {reads:?}");
 }
 
 /// A photo's single `fallback` can point at another album's folder that is now gone (each sync of

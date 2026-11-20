@@ -229,6 +229,16 @@ pub fn write_absent(storage: &mut dyn DestinationStorage, path: &str, bytes: &[u
     storage.write_new_absent(path, &mut Cursor::new(bytes))
 }
 pub fn verify_assets(storage: &dyn DestinationStorage, manifest: &Manifest) -> Result<()> {
+    verify_assets_with(storage, manifest, &BTreeMap::new())
+}
+
+/// [`verify_assets`], except that edit documents in `verified` (path → SHA-256) are not read back.
+///
+/// A sync already hashed the exact bytes of the documents it wrote, and a committed binding's
+/// document was hashed when it was committed and must still be in the destination listing. Reading
+/// every document again after the upload finished cost one existence listing and one download per
+/// photo on UGREENlink: on an album of a thousand photos the bar sat at 100 % for tens of minutes.
+pub fn verify_assets_with(storage: &dyn DestinationStorage, manifest: &Manifest, verified: &BTreeMap<String, String>) -> Result<()> {
     manifest.validate()?;
     // One listing per folder: asking for each object's size separately costs a request (a whole
     // folder listing) per photo on a network destination.
@@ -240,6 +250,9 @@ pub fn verify_assets(storage: &dyn DestinationStorage, manifest: &Manifest) -> R
         let size_ok = known_size == Some(p.byte_size);
         if !size_ok && hash_stream(storage.read(&p.original_path)?.as_mut())? != (p.byte_size, p.sha256.clone()) {
             return Err(Error::Checksum(p.original_path.clone()));
+        }
+        if verified.get(&p.edit_path) == Some(&p.edit_sha256) {
+            continue;
         }
         let data = read_metadata(storage, &p.edit_path)?;
         if sha256(&data) != p.edit_sha256 {
@@ -260,7 +273,18 @@ fn folder_size(storage: &dyn DestinationStorage, folders: &mut BTreeMap<String, 
     listing.get(name).copied()
 }
 pub fn publish(storage: &mut dyn DestinationStorage, manifest: &Manifest, parent: Option<&str>) -> Result<Head> {
-    verify_assets(storage, manifest)?;
+    publish_with(storage, manifest, parent, &BTreeMap::new())
+}
+
+/// [`publish`], with the edit documents a sync already verified (see [`verify_assets_with`]). The
+/// documents are not downloaded again before committing.
+pub fn publish_with(
+    storage: &mut dyn DestinationStorage,
+    manifest: &Manifest,
+    parent: Option<&str>,
+    verified_edits: &BTreeMap<String, String>,
+) -> Result<Head> {
+    verify_assets_with(storage, manifest, verified_edits)?;
     let mut manifest = manifest.clone();
     let mut parent = parent.map(str::to_owned);
     let mut bootstrap = parent.is_none();

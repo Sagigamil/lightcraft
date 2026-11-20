@@ -71,7 +71,13 @@ it at storage time; there is **no WebDAV or protocol fallback**.
    state changed.
 4. Publishes a new manifest commit only after the manifest's originals are on
    the destination at the expected size and every edit document verifies, with
-   the previous commit as parent.
+   the previous commit as parent. The check is one listing per folder, not one
+   request per photo. Edit documents are not downloaded again when the sync can
+   vouch for them: it hashed the exact bytes it wrote, or the photo's committed
+   binding is unchanged and its document is still in the listing. On a
+   thousand-photo album the old readback (a folder listing plus a download per
+   document) left the bar at 100 % for many minutes after the upload had
+   finished. Only documents with no vouched hash are read back and validated.
 5. Records the verified token/revision in the durable ledger and sets each
    photo's fallback to the destination document URI. When the SD source is
    gone, rendering, previews, merge and export read the fallback.

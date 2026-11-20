@@ -890,7 +890,9 @@ impl App {
                     if update {
                         let _ = notify_bridge.call(json!({
                             "op": "syncServiceUpdate",
-                            "title": notify_title,
+                            // The upload is over at stage 8: the notification says what is still
+                            // happening instead of showing "Syncing" at 100 %.
+                            "title": if p.stage >= 8 { format!("Verifying {album_name}") } else { notify_title.clone() },
                             "completed": p.completed_bytes,
                             "total": p.total_bytes,
                             "speed": rate
@@ -1658,11 +1660,18 @@ impl eframe::App for App {
                 )
             });
             let total_files = job.map(|job| usize::try_from(job.progress.total_files.load(Ordering::Relaxed)).unwrap_or(0)).unwrap_or(files);
+            let stage = job.map_or(0, |job| job.progress.stage.load(Ordering::Relaxed));
             let retrying = job.is_some_and(|job| job.progress.retrying.load(Ordering::Relaxed) != 0);
             let label = if live && status.paused {
                 "Paused".to_string()
             } else if live && retrying {
                 "Retrying".to_string()
+            } else if live && stage >= 9 {
+                "Finishing".to_string()
+            } else if live && stage == 8 {
+                // The upload is done; this is the whole-set check and the commit. Saying "Syncing"
+                // with an unchanged 100 % looks like a stall.
+                "Verifying".to_string()
             } else if live {
                 "Syncing".to_string()
             } else {
@@ -1681,7 +1690,13 @@ impl eframe::App for App {
                     let progress = if total == 0 { 0.0 } else { completed as f32 / total as f32 };
                     ui.add(egui::ProgressBar::new(progress).desired_width(140.0).show_percentage());
                     if live {
-                        ui.label(format!("↑ {}", speed_text(self.speed)));
+                        if stage == 8 {
+                            ui.label("checking the copy");
+                        } else if stage >= 9 {
+                            ui.label("committing");
+                        } else {
+                            ui.label(format!("↑ {}", speed_text(self.speed)));
+                        }
                     }
                     // A stored failure belongs to the last finished attempt: while a job runs it
                     // would sit next to live progress and look like this attempt already failed.

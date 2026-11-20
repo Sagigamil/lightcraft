@@ -8,6 +8,7 @@ use std::{
 struct Memory {
     files: BTreeMap<String, Vec<u8>>,
     corrupt: bool,
+    reads: std::sync::Mutex<Vec<String>>,
 }
 impl DestinationStorage for Memory {
     fn list(&self, path: &str) -> Result<Vec<String>> {
@@ -15,6 +16,7 @@ impl DestinationStorage for Memory {
         Ok(self.files.keys().filter_map(|k| k.strip_prefix(&prefix)).filter(|k| !k.contains('/')).map(str::to_owned).collect())
     }
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>> {
+        self.reads.lock().unwrap().push(path.to_string());
         Ok(Box::new(Cursor::new(self.files.get(path).ok_or_else(|| Error::Missing(path.into()))?.clone())))
     }
     fn write_new(&mut self, path: &str, reader: &mut dyn Read) -> Result<()> {
@@ -56,6 +58,34 @@ fn paths_and_future_schemas_are_rejected() {
 fn copy_is_not_verified_on_size_or_write_success() {
     let mut d = Memory { corrupt: true, ..Default::default() };
     assert!(copy_verified(&mut d, "originals/photo.jpg", &mut Cursor::new(b"abc")).is_err());
+}
+/// A document the sync already hashed is not downloaded again before the commit; a document the
+/// caller cannot vouch for is still read and checked.
+#[test]
+fn publish_skips_the_edit_documents_the_sync_already_verified() {
+    let photo = photo();
+    let mut p = PortablePhoto::from_photo(&photo);
+    let original = b"original".to_vec();
+    p.sha256 = sha256(&original);
+    p.byte_size = original.len() as u64;
+    p.original_path = format!("originals/{}-{}.jpg", p.id, &p.sha256[..16]);
+    p.edit_path = format!("edits/{}-r1.json", p.id);
+    let doc = EditDocument { schema_version: 1, photo_id: p.id.clone(), revision: 1, base_revision: 0, photo: portable_snapshot(&photo) };
+    let edit = serde_json::to_vec_pretty(&doc).unwrap();
+    p.edit_sha256 = sha256(&edit);
+    let mut m = Manifest::new("Hanoi", "2026-11-15T00:00:00Z");
+    m.photos.push(p.clone());
+    let mut d = Memory::default();
+    d.files.insert(p.original_path.clone(), original);
+    d.files.insert(p.edit_path.clone(), edit);
+
+    verify_assets(&d, &m).unwrap();
+    assert!(d.reads.lock().unwrap().iter().any(|path| path == &p.edit_path), "without a vouched hash the document is read");
+
+    d.reads.lock().unwrap().clear();
+    let verified = BTreeMap::from([(p.edit_path.clone(), p.edit_sha256.clone())]);
+    verify_assets_with(&d, &m, &verified).unwrap();
+    assert!(!d.reads.lock().unwrap().iter().any(|path| path == &p.edit_path), "a vouched document is not downloaded again");
 }
 #[test]
 fn immutable_commits_restore_and_detect_concurrent_edits() {
