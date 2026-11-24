@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, TryRecvError, channel},
     },
     time::{Duration, Instant},
@@ -205,6 +205,13 @@ struct App {
     gesture: super::gestures::ViewerGesture,
     touches: usize,
     original_before: Option<lightcraft_ui_egui::state::BeforeAfter>,
+    /// When the touch in a focused text field started (a long press opens its edit menu).
+    ime_press: Option<(f64, egui::Pos2)>,
+    /// Where the text field's Paste/Select all menu is shown.
+    ime_menu: Option<egui::Pos2>,
+    /// Events from the text-field menu, delivered at the start of the next frame (the menu is
+    /// drawn after the fields have already handled this frame's input).
+    ime_pending: Vec<egui::Event>,
     /// An AI model extraction failure to show once (the copy runs off the UI thread).
     model_error: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -567,6 +574,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 gesture: Default::default(),
                 touches: 0,
                 original_before: None,
+                ime_press: None,
+                ime_menu: None,
+                ime_pending: Vec::new(),
                 model_error,
             }))
         }),
@@ -1417,6 +1427,15 @@ impl App {
                         "back" => {
                             let _ = self.inner.run("view.back", json!({}));
                         }
+                        // Soft-keyboard edits (ImeView): text, Backspace/Delete and Enter reach
+                        // egui directly, not as synthetic key events that some keyboards lose.
+                        "ime" => {
+                            if let Some(payload) = event.get("value").and_then(Value::as_str)
+                                && let Ok(op) = serde_json::from_str::<Value>(payload)
+                            {
+                                android_ime(ctx, &op);
+                            }
+                        }
                         "albumDestination" => {
                             let root = event.get("value").and_then(Value::as_str).unwrap_or_default().to_string();
                             self.handle_album_destination(ctx, &root);
@@ -1497,12 +1516,124 @@ impl App {
             self.ime_wanted = Some(wanted);
             let _ = self.bridge.call(json!({"op": "keyboard", "visible": wanted}));
         }
+        self.text_field_menu(ctx, wanted.then_some(ime_rect).flatten());
+    }
+
+    /// A long press inside the focused text field opens Android-style Paste / Select all (egui has
+    /// no context menu of its own on touch, and Android's own view never sees these taps).
+    fn text_field_menu(&mut self, ctx: &egui::Context, field: Option<egui::Rect>) {
+        let Some(rect) = field else {
+            self.ime_press = None;
+            self.ime_menu = None;
+            return;
+        };
+        let (down, pos, now) = ctx.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.time));
+        if down {
+            if let Some(p) = pos.filter(|p| rect.contains(*p)) {
+                match self.ime_press {
+                    Some((started, _)) if now - started >= 0.5 => {
+                        self.ime_menu = Some(p);
+                        self.ime_press = None;
+                    }
+                    Some((_, from)) if from.distance(p) > 16.0 => self.ime_press = Some((now, p)),
+                    Some(_) => {}
+                    None => self.ime_press = Some((now, p)),
+                }
+            } else {
+                self.ime_press = None;
+            }
+        } else {
+            self.ime_press = None;
+        }
+        let Some(anchor) = self.ime_menu else { return };
+        let mut close = false;
+        let area = egui::Area::new(egui::Id::new("android-text-menu")).order(egui::Order::Foreground).fixed_pos(anchor).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(150.0);
+                if ui.button("Paste").clicked() {
+                    if let Ok(reply) = self.bridge.call(json!({"op": "clipboardGet"})) {
+                        let text = reply.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+                        if !text.is_empty() {
+                            self.ime_pending.push(egui::Event::Paste(text));
+                        }
+                    }
+                    close = true;
+                }
+                if ui.button("Select all").clicked() {
+                    self.ime_pending.push(egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: Some(egui::Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    });
+                    close = true;
+                }
+                // A guaranteed way to empty a field when a keyboard's own Backspace does nothing
+                // (a pre-filled name, a keyboard that will not delete at all).
+                if ui.button("Clear").clicked() {
+                    self.ime_pending.push(egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: Some(egui::Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    });
+                    self.ime_pending.push(egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        physical_key: Some(egui::Key::Backspace),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    close = true;
+                }
+            });
+        });
+        if close || ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos().is_none_or(|p| !area.response.rect.contains(p)))
+        {
+            self.ime_menu = None;
+        }
+    }
+}
+
+/// Feed one soft-keyboard edit into egui. `replace` is the composition already in the field; the
+/// keyboard cannot see the text (it lives in Rust), so it sends counts and text rather than the
+/// resulting field contents. Enter is the keyboard's Done/newline key.
+fn android_ime(ctx: &egui::Context, op: &Value) {
+    let count = |key: &str| op.get(key).and_then(Value::as_u64).unwrap_or(0).min(4096) as usize;
+    let key_event =
+        |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let mut events = Vec::new();
+    for _ in 0..count("replace").saturating_add(count("before")) {
+        events.push(key_event(egui::Key::Backspace, egui::Modifiers::NONE));
+    }
+    for _ in 0..count("after") {
+        events.push(key_event(egui::Key::Delete, egui::Modifiers::NONE));
+    }
+    if let Some(text) = op.get("text").and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        events.push(egui::Event::Text(text.to_string()));
+    }
+    if op.get("enter").and_then(Value::as_bool).unwrap_or(false) {
+        events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+    }
+    if !events.is_empty() {
+        ctx.input_mut(|i| i.events.extend(events));
+        ctx.request_repaint();
     }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll(ctx);
+        // The text-field menu's Paste/Select all were clicked after the fields handled last
+        // frame's input; deliver them now, before the UI runs.
+        if !self.ime_pending.is_empty() {
+            let events = std::mem::take(&mut self.ime_pending);
+            ctx.input_mut(|i| i.events.extend(events));
+        }
         let original = self.gesture.original(ctx.input(|i| i.time));
         if original && self.original_before.is_none() {
             self.original_before = Some(self.inner.ui.before_after);
@@ -1543,7 +1674,13 @@ impl eframe::App for App {
             self.inner.toast_error(ctx, e);
             self.last_save = Instant::now();
         }
-        ctx.request_repaint_after(Duration::from_millis(100));
+        ctx.request_repaint_after(if self.ime_wanted == Some(true) {
+            // The soft keyboard's edits arrive as events polled once per frame; a keyboard frame
+            // rate keeps typing responsive (100 ms made each character visibly lag).
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(100)
+        });
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         for event in &raw.events {

@@ -69,6 +69,7 @@ public final class MainActivity extends NativeActivity {
         getWindow().setNavigationBarColor(0xff191919);
         // the soft keyboard's target (see ImeView): without it, Backspace is often dropped
         imeView = new ImeView(this);
+        imeView.setEmitter(this::event);
         addContentView(imeView, new android.view.ViewGroup.LayoutParams(1, 1));
         imeView.requestFocus();
     }
@@ -551,6 +552,28 @@ public final class MainActivity extends NativeActivity {
                     event("destination", source); break;
                 }
                 case "exportExists": r.put("exists", findExport(q.getString("name")) != null); break;
+                // The text-field menu's Paste/Copy: Android's clipboard is not reachable from
+                // egui's own clipboard abstraction on this platform.
+                case "clipboardGet": {
+                    android.content.ClipboardManager clipboard =
+                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    android.content.ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+                    String text = "";
+                    if (clip != null && clip.getItemCount() > 0) {
+                        CharSequence value = clip.getItemAt(0).coerceToText(this);
+                        if (value != null) text = value.toString();
+                    }
+                    r.put("text", text);
+                    break;
+                }
+                case "clipboardSet": {
+                    android.content.ClipboardManager clipboard =
+                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (clipboard != null) {
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("LightCraft", q.optString("text", "")));
+                    }
+                    break;
+                }
                 // Battery-optimization exemption: without it several OEM builds stop the sync
                 // service not long after the screen locks. `request` opens the system dialog.
                 case "batteryExempt": {
