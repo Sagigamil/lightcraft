@@ -525,6 +525,10 @@ public final class MainActivity extends NativeActivity {
                 case "keyboard": {
                     boolean visible = q.optBoolean("visible", false);
                     ImeView.setWanted(visible);
+                    int caret = q.optInt("caret", -1);
+                    if (imeView != null && caret >= 0) {
+                        imeView.setModel(caret, q.optInt("selStart", caret), q.optInt("selEnd", caret));
+                    }
                     runOnUiThread(() -> {
                         android.view.inputmethod.InputMethodManager imm =
                             (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);

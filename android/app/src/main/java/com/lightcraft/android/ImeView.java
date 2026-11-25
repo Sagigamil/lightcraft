@@ -1,7 +1,10 @@
 package com.lightcraft.android;
 
 import android.content.Context;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Selection;
+import android.text.SpannableStringBuilder;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
@@ -21,6 +24,11 @@ import org.json.JSONObject;
  * some keyboards, which is why Backspace did nothing while typing worked. Rust feeds the event into
  * egui as text, Backspace/Delete and Enter, so every text field edits the same way regardless of
  * the keyboard.
+ *
+ * <p>The connection also keeps a model of the field: a run of placeholders as long as the text
+ * before the caret (Rust sends the caret position). A keyboard that cannot see any text either
+ * sends no delete at all or sends one with a count of zero, which needed several presses to remove
+ * one character; with the model its Backspace and word-delete counts are right.
  */
 final class ImeView extends View {
     /** Delivers one event to the activity's event queue (polled by Rust). */
@@ -32,6 +40,10 @@ final class ImeView extends View {
     private static volatile boolean wanted;
 
     private Emitter emitter;
+    private volatile Connection connection;
+    private volatile int modelCaret = -1;
+    private volatile int modelSelStart = -1;
+    private volatile int modelSelEnd = -1;
 
     static void setWanted(boolean value) { wanted = value; }
 
@@ -40,6 +52,18 @@ final class ImeView extends View {
     private void send(JSONObject event) {
         Emitter e = emitter;
         if (e != null) e.emit("ime", event.toString());
+    }
+
+    /** Rust's view of the focused field: where the caret and selection are (characters). */
+    void setModel(int caret, int selStart, int selEnd) {
+        modelCaret = caret;
+        modelSelStart = selStart;
+        modelSelEnd = selEnd;
+        // The bridge calls arrive on a Rust worker thread; the buffer belongs to the IME thread.
+        post(() -> {
+            Connection c = connection;
+            if (c != null) c.applyModel(caret, selStart, selEnd);
+        });
     }
 
     ImeView(Context context) {
@@ -62,16 +86,40 @@ final class ImeView extends View {
         out.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_ACTION_DONE;
         out.initialSelStart = 0;
         out.initialSelEnd = 0;
-        return new Connection(this);
+        Connection created = new Connection(this);
+        connection = created;
+        created.applyModel(modelCaret, modelSelStart, modelSelEnd);
+        return created;
     }
 
     private static final class Connection extends BaseInputConnection {
         /** Code points of composing text already inserted (replaced on the next update). */
         private int composing = 0;
 
+        /** Placeholders for the text before the caret: only its length matters to the keyboard. */
+        private final SpannableStringBuilder buffer = new SpannableStringBuilder();
+
         private final ImeView view;
 
         Connection(ImeView view) { super(view, false); this.view = view; }
+
+        @Override public Editable getEditable() { return buffer; }
+
+        /** Match the field Rust reports: {@code caret} characters before the caret, no more. */
+        void applyModel(int caret, int selStart, int selEnd) {
+            if (caret < 0 || composing > 0) return;
+            int length = buffer.length();
+            if (caret < length) {
+                buffer.delete(caret, length);
+            } else {
+                for (int i = length; i < caret; i++) buffer.append('x');
+            }
+            int a = Math.max(0, Math.min(Math.min(selStart, selEnd), caret));
+            int b = Math.max(0, Math.min(Math.max(selStart, selEnd), caret));
+            if (Selection.getSelectionStart(buffer) != a || Selection.getSelectionEnd(buffer) != b) {
+                Selection.setSelection(buffer, a, b);
+            }
+        }
 
         private void send(int replace, int before, int after, String text, boolean enter) {
             JSONObject event = new JSONObject();
@@ -89,6 +137,18 @@ final class ImeView extends View {
 
         /** Insert `text`, first removing the composition that is already in the field. */
         private void insert(String text) {
+            int at = Selection.getSelectionStart(buffer);
+            int end = Selection.getSelectionEnd(buffer);
+            if (at < 0) {
+                at = buffer.length();
+                end = at;
+            }
+            int from = Math.max(0, at - composing);
+            if (end < at) end = at;
+            StringBuilder filled = new StringBuilder();
+            for (int i = 0; i < (text == null ? 0 : text.length()); i++) filled.append('x');
+            buffer.replace(from, end, filled);
+            Selection.setSelection(buffer, from + filled.length());
             send(composing, 0, 0, text, false);
         }
 
@@ -114,6 +174,15 @@ final class ImeView extends View {
             // Some keyboards ask for 0/0 once they believe the field is empty (they cannot read the
             // text, which lives in Rust). The user did press Backspace, so delete one character.
             if (before <= 0 && after <= 0) before = 1;
+            int at = Selection.getSelectionStart(buffer);
+            int end = Selection.getSelectionEnd(buffer);
+            if (at >= 0) {
+                if (end < at) end = at;
+                int from = Math.max(0, at - before);
+                int to = Math.min(buffer.length(), end + after);
+                if (from < to) buffer.delete(from, to);
+                Selection.setSelection(buffer, from);
+            }
             composing = 0;
             send(0, before, after, null, false);
             return true;
@@ -140,13 +209,9 @@ final class ImeView extends View {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 switch (event.getKeyCode()) {
                     case KeyEvent.KEYCODE_DEL:
-                        composing = 0;
-                        send(0, 1, 0, null, false);
-                        return true;
+                        return deleteSurroundingText(1, 0);
                     case KeyEvent.KEYCODE_FORWARD_DEL:
-                        composing = 0;
-                        send(0, 0, 1, null, false);
-                        return true;
+                        return deleteSurroundingText(0, 1);
                     case KeyEvent.KEYCODE_ENTER:
                     case KeyEvent.KEYCODE_NUMPAD_ENTER:
                         composing = 0;

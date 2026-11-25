@@ -209,6 +209,8 @@ struct App {
     ime_press: Option<(f64, egui::Pos2)>,
     /// Where the text field's Paste/Select all menu is shown.
     ime_menu: Option<egui::Pos2>,
+    /// Last soft-keyboard model sent to Android: (caret, selection start, selection end), in chars.
+    ime_model: Option<(usize, usize, usize)>,
     /// Events from the text-field menu, delivered at the start of the next frame (the menu is
     /// drawn after the fields have already handled this frame's input).
     ime_pending: Vec<egui::Event>,
@@ -576,6 +578,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 original_before: None,
                 ime_press: None,
                 ime_menu: None,
+                ime_model: None,
                 ime_pending: Vec::new(),
                 model_error,
             }))
@@ -1512,9 +1515,20 @@ impl App {
         });
         let tapped_inside = wanted
             && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| ime_rect.is_some_and(|rect| rect.contains(pos))));
-        if self.ime_wanted != Some(wanted) || tapped_inside {
+        // The cursor before the keyboard: the keyboard cannot read the field (the text lives in
+        // egui), and a keyboard that believes the field is empty sends no (or zero) deletes. Give
+        // it the caret position so Backspace and word-delete see text of the right length.
+        let model = wanted.then(|| text_field_model(ctx)).flatten();
+        if self.ime_wanted != Some(wanted) || tapped_inside || model != self.ime_model {
             self.ime_wanted = Some(wanted);
-            let _ = self.bridge.call(json!({"op": "keyboard", "visible": wanted}));
+            self.ime_model = model;
+            let mut request = json!({"op": "keyboard", "visible": wanted});
+            if let Some((caret, start, end)) = model {
+                request["caret"] = json!(caret);
+                request["selStart"] = json!(start);
+                request["selEnd"] = json!(end);
+            }
+            let _ = self.bridge.call(request);
         }
         self.text_field_menu(ctx, wanted.then_some(ime_rect).flatten());
     }
@@ -1595,6 +1609,17 @@ impl App {
             self.ime_menu = None;
         }
     }
+}
+
+/// The focused text field's caret and selection (characters), for the soft keyboard's buffer model.
+/// The keyboard cannot read the field (the text lives in egui), and one that believes the field is
+/// empty sends no (or zero) deletes; this gives it text of the right length before the caret.
+fn text_field_model(ctx: &egui::Context) -> Option<(usize, usize, usize)> {
+    let id = ctx.memory(|m| m.focused())?;
+    let state = egui::text_edit::TextEditState::load(ctx, id)?;
+    let range = state.cursor.char_range()?;
+    let (a, b) = (range.primary.index.0, range.secondary.index.0);
+    Some((a, a.min(b), a.max(b)))
 }
 
 /// Feed one soft-keyboard edit into egui. `replace` is the composition already in the field; the
