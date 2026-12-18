@@ -30,7 +30,7 @@ pub fn configure(session: &mut Session, read: ByteReader, names: Names) {
     let gate = Arc::new(Mutex::new(()));
     let (reader, serial) = (read.clone(), gate.clone());
     let thumb_edge = lightcraft_engine::media::THUMB_SIZES[lightcraft_engine::media::THUMB_SIZES.len() - 1];
-    session.media.file_loader = Some(Arc::new(move |uri, edge| {
+    session.media.file_loader = Some(Arc::new(move |uri, edge, with| {
         let _lease = serial.lock().map_err(|_| "Source decoder lock failed")?;
         // Thumbnails of a destination original read the small unedited image the sync wrote
         // beside it (a few tens of KB) instead of the whole original. An album without one
@@ -43,7 +43,7 @@ pub fn configure(session: &mut Session, read: ByteReader, names: Names) {
         } else {
             reader(uri)?
         };
-        lightcraft_engine::files::load_vec(bytes, edge)
+        lightcraft_engine::files::load_vec(bytes, edge, with)
     }));
     let (reader, serial) = (read.clone(), gate.clone());
     session.media.file_probe = Some(Arc::new(move |uri| {

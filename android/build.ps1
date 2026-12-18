@@ -12,14 +12,17 @@ $bin = Join-Path $ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin'
 $target = if ($Abi -eq 'arm64-v8a') { 'aarch64-linux-android' } else { 'x86_64-linux-android' }
 $key = 'CARGO_TARGET_' + $target.ToUpper().Replace('-','_') + '_LINKER'
 $ccKey = 'CC_' + $target.Replace('-','_')
+$cxxKey = 'CXX_' + $target.Replace('-','_')
 $arKey = 'AR_' + $target.Replace('-','_')
 $oldLinker = [Environment]::GetEnvironmentVariable($key, 'Process')
 $oldCc = [Environment]::GetEnvironmentVariable($ccKey, 'Process')
+$oldCxx = [Environment]::GetEnvironmentVariable($cxxKey, 'Process')
 $oldAr = [Environment]::GetEnvironmentVariable($arKey, 'Process')
 $oldTargetDir = $env:CARGO_TARGET_DIR
 [Environment]::SetEnvironmentVariable($key, (Join-Path $bin ($target + '29-clang.cmd')), 'Process')
-# ring (TLS for ureq) builds C/assembly through cc-rs, which needs the NDK compiler/archiver.
+# crates with C code (ring, via rustls) find the NDK compiler from these
 [Environment]::SetEnvironmentVariable($ccKey, (Join-Path $bin ($target + '29-clang.cmd')), 'Process')
+[Environment]::SetEnvironmentVariable($cxxKey, (Join-Path $bin ($target + '29-clang++.cmd')), 'Process')
 [Environment]::SetEnvironmentVariable($arKey, (Join-Path $bin 'llvm-ar.exe'), 'Process')
 $profile = $Configuration.ToLower()
 $dist = Join-Path $PSScriptRoot 'dist'
@@ -192,9 +195,8 @@ try {
         'MobileSAM' { @('mobilesam') }
     }
     foreach ($edition in $editions) { Build-Edition $edition }
-} finally {
-    [Environment]::SetEnvironmentVariable($key, $oldLinker, 'Process')
     [Environment]::SetEnvironmentVariable($ccKey, $oldCc, 'Process')
+    [Environment]::SetEnvironmentVariable($cxxKey, $oldCxx, 'Process')
     [Environment]::SetEnvironmentVariable($arKey, $oldAr, 'Process')
     $env:CARGO_TARGET_DIR = $oldTargetDir
 }

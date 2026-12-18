@@ -460,16 +460,8 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let sync_writer = writer.clone();
     let b = bridge.clone();
     let destination_bridge = bridge.clone();
-    let exists_bridge = bridge.clone();
     let services = Services {
-        export_exists: Some(Arc::new(move |path| {
-            exists_bridge
-                .call(json!({"op":"exportExists", "name":super::storage::export_name(path).unwrap_or("")}))
-                .ok()
-                .and_then(|v| v.get("exists").and_then(Value::as_bool))
-                .unwrap_or(false)
-        })),
-        pick_export_folder: Some(Box::new(move || {
+        pick_folder: Some(Box::new(move || {
             let _ = destination_bridge.call(json!({"op":"destination"}));
             None
         })),
@@ -490,7 +482,18 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let mut store = FsStore::open(&dir).map_err(|e| e.to_string())?;
     let saved = store.read("ui.json").map_err(|e| e.to_string())?.unwrap_or_default();
     if !saved.is_empty() {
-        match serde_json::from_slice::<UiState>(&saved) {
+        // The tablet did not go through the desktop's settings migration, so an arrangement
+        // saved before the current docking generation (a Presets column of its own, wider than
+        // the screen) has to be dropped here or it is never rebuilt.
+        let loaded: Result<UiState, String> = match serde_json::from_slice::<Value>(&saved) {
+            Ok(Value::Object(mut fields)) => {
+                lightcraft_ui_egui::docking::drop_outdated(&mut fields);
+                serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())
+            }
+            Ok(_) => Err("the saved settings are not an object".into()),
+            Err(e) => Err(e.to_string()),
+        };
+        match loaded {
             Ok(ui) => inner.ui = ui.sanitized(),
             Err(e) => {
                 store.write_atomic("ui.corrupt.json", &saved).map_err(|e| e.to_string())?;
@@ -499,10 +502,18 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
         }
     } else {
         inner.ui.settings.memory_mb = 512;
-        inner.ui.settings.preview_edge = 2048;
+        inner.ui.settings.preview_limit = 1600;
     }
     // a tablet cannot hover: show the eye on every Edit section header
     inner.ui.touch_ui = true;
+    // The tablet is narrow: Presets shares the Tools column as a tab (never a second column,
+    // which ran off the screen). Show that tab so presets stay one tap away.
+    inner.ui.presets = true;
+    inner.ui.left_width = 200.0;
+    inner.ui.right_width = 300.0;
+    if matches!(inner.ui.view, lightcraft_ui_egui::state::ViewMode::Detail) {
+        inner.ui.left_panel = false;
+    }
     let destination = bridge.call(json!({"op":"exportDestination"}))?;
     super::storage::set_export_destination(&mut inner, destination.get("value").and_then(Value::as_str).unwrap_or_default());
     // Several OEM builds stop a foreground service shortly after the screen locks unless the app
@@ -1742,7 +1753,7 @@ impl eframe::App for App {
                 }
             }
         }
-        self.inner.raw_input_hook(raw);
+        self.inner.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();

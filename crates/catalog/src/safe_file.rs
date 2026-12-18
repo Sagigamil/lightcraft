@@ -459,7 +459,7 @@ mod tests {
             // no hard links on this volume (FAT/exFAT, some shares), as in `publish_new`
             Err(e) => {
                 let _ = fs::remove_dir_all(&d);
-                eprintln!("skipped: no hard links in {}: {e}", d.display());
+                lightcraft_testkit::skip!(System, "no hard links in {}: {e}", d.display());
                 return;
             }
         }
