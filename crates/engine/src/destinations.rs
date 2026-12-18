@@ -144,6 +144,46 @@ fn clear_uploaded_in_run(ids: impl IntoIterator<Item = PhotoId>) {
     }
 }
 
+/// Albums whose sync job is running right now, in any stage: reading the destination, uploading,
+/// verifying the copy and publishing the commit. The album badge's orange dot means exactly this
+/// (`destination.sync`), and nothing else: an album that needs a sync but is idle has no mark.
+///
+/// Keyed by the portable destination identity (a UUID), not the device-local album id: two
+/// libraries' numeric ids collide, and a test process or a batch tool may hold several sessions.
+static SYNCING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn sync_key(album_id: &str, album: u64) -> String {
+    if album_id.is_empty() { format!("album:{album}") } else { format!("dest:{album_id}") }
+}
+
+pub fn album_syncing(album_id: &str, album: u64) -> bool {
+    let key = sync_key(album_id, album);
+    SYNCING.lock().map(|s| s.contains(&key)).unwrap_or(false)
+}
+
+/// Some album has a sync job running (the app keeps the screen awake only while this is true).
+pub fn any_album_syncing() -> bool {
+    SYNCING.lock().map(|s| !s.is_empty()).unwrap_or(false)
+}
+
+struct SyncingGuard(String);
+
+fn begin_album_sync(album_id: &str, album: u64) -> SyncingGuard {
+    let key = sync_key(album_id, album);
+    if let Ok(mut s) = SYNCING.lock() {
+        s.insert(key.clone());
+    }
+    SyncingGuard(key)
+}
+
+impl Drop for SyncingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = SYNCING.lock() {
+            s.remove(&self.0);
+        }
+    }
+}
+
 struct UploadJobGuard(u64);
 
 fn begin_upload_job(job: u64) -> UploadJobGuard {
@@ -624,6 +664,8 @@ impl DestinationJob {
         progress: &(dyn Fn(DestinationProgress) + Sync),
     ) -> std::result::Result<DestinationJobResult, String> {
         self.config.validate()?;
+        // The album badge is orange for exactly this window: a sync job is running for it.
+        let _syncing = begin_album_sync(&self.album_id, self.album.0);
         let total_bytes = self.photos.iter().filter(|p| p.in_library()).map(|p| p.file_size).sum();
         let total_files = self.photos.iter().filter(|p| p.in_library()).count() as u64;
         progress(DestinationProgress { total_bytes, total_files, ..Default::default() });
@@ -1040,38 +1082,67 @@ impl Session {
     }
 
     fn destination_dot_of(&self, record: &DestinationRecord) -> SyncDot {
-        let ledger = &record.ledger;
-        if ledger.paused {
-            // A pause is deliberate: never look green (or grey) while the user has it stopped.
+        // Orange is a job in progress, green is a verified copy of what the album holds now, and
+        // no mark is everything else: never started, changes waiting, paused or failed.
+        if album_syncing(&record.album_id, record.album.0) {
             SyncDot::Orange
-        } else if !ledger.started {
+        } else if self.destination_current(record) {
+            SyncDot::Green
+        } else {
             SyncDot::Grey
-        } else if ledger.verified_revision == Some(ledger.revision)
+        }
+    }
+
+    /// Every original and edit document the album holds now is verified at the destination and the
+    /// manifest is committed for that same content.
+    fn destination_current(&self, record: &DestinationRecord) -> bool {
+        let ledger = &record.ledger;
+        ledger.verified_revision == Some(ledger.revision)
             && ledger.committed_token.is_some()
             && ledger.error.is_none()
             && !ledger.conflict
             && record.verified_fingerprint == Some(record.fingerprint)
-        {
-            SyncDot::Green
-        } else {
-            SyncDot::Orange
-        }
+    }
+
+    /// The album had a sync before, is not paused or failed for good, and its content changed since
+    /// (or the last attempt did not finish): automatic sync may pick it up again. A never-started
+    /// album is not stale: the user presses Sync on it first.
+    pub fn destination_needs_sync(&self, id: AlbumId) -> bool {
+        let Some(record) = self.destination_record(id) else { return false };
+        record.ledger.started
+            && !record.ledger.paused
+            && !record.ledger.conflict
+            && !self.destination_current(record)
+            && record.ledger.error.as_deref().is_none_or(retryable_error)
     }
 
     fn destination_label(&self, record: &DestinationRecord) -> String {
-        match self.destination_dot_of(record) {
-            SyncDot::Grey => "Not synced".into(),
-            SyncDot::Green => "Synced".into(),
-            SyncDot::Orange if record.ledger.conflict => "Conflict — both versions preserved".into(),
-            SyncDot::Orange if record.ledger.paused => "Paused".into(),
-            SyncDot::Orange if record.ledger.error.is_some() => "Sync failed — retry".into(),
-            SyncDot::Orange if record.ledger.available == Some(false) => "Waiting for destination".into(),
-            SyncDot::Orange if record.ledger.total_bytes > 0 && record.ledger.completed_bytes < record.ledger.total_bytes => {
-                let percent = record.ledger.completed_bytes.saturating_mul(100) / record.ledger.total_bytes;
-                format!("Syncing {percent}%")
+        let label = |dot: SyncDot| match dot {
+            SyncDot::Grey => "Not synced",
+            SyncDot::Green => "Synced",
+            SyncDot::Orange => "Syncing",
+        };
+        if album_syncing(&record.album_id, record.album.0) {
+            let ledger = &record.ledger;
+            if ledger.total_bytes > 0 && ledger.completed_bytes < ledger.total_bytes {
+                let percent = ledger.completed_bytes.saturating_mul(100) / ledger.total_bytes;
+                return format!("Syncing {percent}%");
             }
-            SyncDot::Orange => "Syncing".into(),
+            return label(SyncDot::Orange).into();
         }
+        if record.ledger.paused {
+            return "Paused".into();
+        }
+        if record.ledger.conflict {
+            return "Conflict — both versions preserved".into();
+        }
+        if record.ledger.error.is_some() {
+            return "Sync failed — retry".into();
+        }
+        if record.ledger.available == Some(false) {
+            return "Waiting for destination".into();
+        }
+        label(self.destination_dot_of(record)).into()
     }
 
     pub fn destination_status(&self, id: AlbumId) -> Option<DestinationStatus> {
@@ -1311,6 +1382,8 @@ impl Session {
         self.destinations.upsert(id, record.clone());
         self.rebuild_destination_photos();
         self.save_destinations()?;
+        let dot = self.destination_dot_of(&record);
+        let label = self.destination_label(&record);
         Ok(json!({
             "album": id.0,
             "albumId": record.album_id,
@@ -1319,8 +1392,8 @@ impl Session {
             "files": result.files,
             "bytes": result.bytes,
             "skipped": result.skipped,
-            "dot": if record.verified_fingerprint.is_some() { SyncDot::Green } else { SyncDot::Orange },
-            "label": if record.verified_fingerprint.is_some() { "Synced" } else { "Syncing" },
+            "dot": dot,
+            "label": label,
         }))
     }
 

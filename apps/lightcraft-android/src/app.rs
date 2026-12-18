@@ -1376,10 +1376,11 @@ impl App {
                 };
                 let mut candidate = None;
                 for record in &self.inner.session.destinations.records {
-                    let dot = self.inner.session.destination_dot(record.album);
-                    // Only an album that already had a sync (started) is picked up again. A
-                    // newly bound album stays grey until the user presses Sync on it.
-                    let stale = dot == Some(lightcraft_catalog::destination::SyncDot::Orange);
+                    // Only an album that already had a sync (started) is picked up again, and only
+                    // while its content differs from the last verified copy. A newly bound album
+                    // stays unmarked until the user presses Sync on it. (The badge's orange dot
+                    // means "a job is running", not "needs a sync", so this is its own question.)
+                    let stale = self.inner.session.destination_needs_sync(record.album);
                     let retryable = record.ledger.error.as_deref().is_none_or(lightcraft_engine::destinations::retryable_error);
                     if stale && retryable && !record.ledger.conflict && !record.ledger.paused {
                         candidate = Some(record.album);
@@ -1842,10 +1843,15 @@ impl eframe::App for App {
             let mut retry = false;
             egui::Panel::top("destination-status").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let color = match status.dot {
-                        lightcraft_catalog::destination::SyncDot::Grey => egui::Color32::from_rgb(150, 150, 150),
-                        lightcraft_catalog::destination::SyncDot::Orange => egui::Color32::from_rgb(230, 145, 35),
-                        lightcraft_catalog::destination::SyncDot::Green => egui::Color32::from_rgb(52, 170, 85),
+                    // The strip is only shown for an album with a destination: orange while its
+                    // job runs, green when the copy is verified, grey when it is idle.
+                    let color = if live {
+                        egui::Color32::from_rgb(230, 145, 35)
+                    } else {
+                        match status.dot {
+                            lightcraft_catalog::destination::SyncDot::Green => egui::Color32::from_rgb(52, 170, 85),
+                            _ => egui::Color32::from_rgb(150, 150, 150),
+                        }
                     };
                     ui.colored_label(color, "*");
                     ui.label(format!("{label} - {files}/{total_files} file(s), {completed} / {total} bytes"));

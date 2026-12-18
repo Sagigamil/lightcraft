@@ -57,11 +57,12 @@ fn row_named(
     row_trailing(app, ui, id, icon, label, spoken, count, selected, indent, 0.0, None).0
 }
 
-/// The destination sync dot beside an album name: grey not started, orange syncing/incomplete,
-/// green verified.
+/// The destination sync dot beside an album name: orange while a sync job runs, green verified,
+/// and no mark at all when the album is not synced (never started, changes waiting, paused or
+/// failed).
 fn paint_sync_dot(ui: &egui::Ui, at: egui::Pos2, dot: SyncDot) {
     let color = match dot {
-        SyncDot::Grey => egui::Color32::from_rgb(150, 150, 150),
+        SyncDot::Grey => return,
         SyncDot::Orange => egui::Color32::from_rgb(230, 145, 35),
         SyncDot::Green => egui::Color32::from_rgb(52, 170, 85),
     };
@@ -118,7 +119,7 @@ fn row_trailing(
     let slot_right = if count_galley.is_some() { count_left - 4.0 } else { count_left + 8.0 };
     let slot = Rect::from_min_max(pos2(slot_right - trailing, r.top()), pos2(slot_right, r.bottom()));
     // the name gives way to the count and the sync dot: cut with an ellipsis, in full on hover
-    let dot_room = if dot.is_some() { 12.0 } else { 0.0 };
+    let dot_room = if dot.is_some_and(|d| d != SyncDot::Grey) { 12.0 } else { 0.0 };
     let room = count_left - 8.0 - label_left - trailing - dot_room;
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), color).size().x;
     let full_w = measure(label);

@@ -188,7 +188,65 @@ fn green_only_after_verified_originals_and_a_committed_manifest() {
 }
 
 #[test]
-fn any_edit_turns_a_green_album_orange_until_resynced() {
+fn an_album_is_orange_only_while_its_job_runs() {
+    use std::sync::Condvar;
+    struct BlockingIo {
+        memory: Memory,
+        started: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl DestinationIo for BlockingIo {
+        fn storage(&self, kind: DestinationKind, root: &str, path: &str) -> std::result::Result<Box<dyn DestinationStorage>, String> {
+            *self.started.0.lock().unwrap() = true;
+            self.started.1.notify_all();
+            let (held, cv) = &*self.release;
+            let mut go = held.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+            drop(go);
+            MemoryIo { memory: self.memory.clone() }.storage(kind, root, path)
+        }
+        fn read_source(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+            MemoryIo { memory: self.memory.clone() }.read_source(path)
+        }
+        fn uri_for(&self, kind: DestinationKind, root: &str, path: &str, relative: &str) -> std::result::Result<String, String> {
+            MemoryIo { memory: self.memory.clone() }.uri_for(kind, root, path, relative)
+        }
+    }
+    let memory = Memory::default();
+    // A device-local id no other test uses: the running set is process-wide like the gate.
+    let album = AlbumId(909_771);
+    let mut s = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first")]);
+    s.execute("destination.configure", &json!({"id": album.0, "root": "tree", "path": "Trip"})).unwrap();
+    let job = s.destination_job(album).unwrap();
+    let io = Arc::new(BlockingIo {
+        memory: memory.clone(),
+        started: Arc::new((Mutex::new(false), Condvar::new())),
+        release: Arc::new((Mutex::new(false), Condvar::new())),
+    });
+    let running_io: Arc<dyn DestinationIo> = io.clone();
+    let handle = std::thread::spawn(move || job.run(&running_io));
+    {
+        let (held, cv) = &*io.started;
+        let mut begun = held.lock().unwrap();
+        while !*begun {
+            begun = cv.wait(begun).unwrap();
+        }
+    }
+    let running = status(&s, album);
+    assert_eq!(running["dot"], "orange", "a job is running for this album: {running}");
+    assert_eq!(running["label"], "Syncing", "{running}");
+    *io.release.0.lock().unwrap() = true;
+    io.release.1.notify_all();
+    let result = handle.join().unwrap().expect("the job succeeds");
+    assert_eq!(status(&s, album)["dot"], "grey", "the result is not applied yet: never green early");
+    s.destination_apply(album, result).unwrap();
+    assert_eq!(status(&s, album)["dot"], "green", "verified and committed: green");
+}
+
+#[test]
+fn any_edit_leaves_a_green_album_unmarked_until_resynced() {
     let memory = Memory::default();
     let album = AlbumId(1);
     let mut s = session_with_album(&memory, album, &[(PhotoId(1), "content://source/1", b"first")]);
@@ -199,7 +257,7 @@ fn any_edit_turns_a_green_album_orange_until_resynced() {
     s.selection = crate::Selection::single(PhotoId(1));
     s.execute("photo.rate", &json!({"rating": 5})).unwrap();
     let stale = status(&s, album);
-    assert_eq!(stale["dot"], "orange", "{stale}");
+    assert_eq!(stale["dot"], "grey", "an idle album with changes waiting has no mark: {stale}");
     assert!(s.execute("destination.release", &json!({"id": 1, "deleteAppCopies": true})).is_err());
 
     let again = s.execute("destination.sync", &json!({"id": 1})).unwrap();
@@ -250,7 +308,7 @@ fn a_corrupt_readback_never_reports_green() {
     s.set_destination_io(Arc::new(CorruptIo(memory.clone())));
     assert!(s.execute("destination.sync", &json!({"id": 1})).is_err());
     let s2 = status(&s, album);
-    assert_eq!(s2["dot"], "orange", "{s2}");
+    assert_eq!(s2["dot"], "grey", "a failed album that is not running has no mark: {s2}");
     assert!(s2["error"].as_str().is_some_and(|e| e.contains("Checksum")), "{s2}");
 }
 
@@ -316,7 +374,7 @@ fn the_ledger_and_binding_survive_reopening_the_library() {
 
     s.selection = crate::Selection::single(PhotoId(1));
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
-    assert_eq!(status(&s, album)["dot"], "orange");
+    assert_eq!(status(&s, album)["dot"], "grey");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -716,7 +774,7 @@ fn a_pause_survives_reopening_the_library() {
     let stopped = status(&s, album);
     assert_eq!(stopped["paused"], true, "{stopped}");
     assert_eq!(stopped["label"], "Paused");
-    assert_eq!(stopped["dot"], "orange", "a pause never shows green");
+    assert_eq!(stopped["dot"], "green", "pausing does not unsync what is already verified: the label says Paused, the copy is still uploaded");
 
     // Reopen: the flag comes back from destinations.json.
     s.open_library(&dir, false).unwrap();

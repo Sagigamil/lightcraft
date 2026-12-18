@@ -157,7 +157,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 lightcraft_engine::LibrarySource::Album(id) => app.session.destination_status(id),
                 _ => None,
             };
-            let dot_room = if album_dot.is_some() { 12.0 } else { 0.0 };
+            // orange while a sync job runs, green verified, no mark otherwise (see left.rs)
+            let dot_room = if album_dot.as_ref().is_some_and(|s| s.dot != SyncDot::Grey) { 12.0 } else { 0.0 };
             // the title gives way to the count and the sync dot: a long album name is trimmed, in full on hover
             let room = (hr.width() - 20.0 - count_w - 36.0 - dot_room).max(0.0);
             let font = t.semibold(17.0);
@@ -168,14 +169,16 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             crate::widgets::register(ui.ctx(), "grid:count", count_rect);
             if let Some(status) = album_dot {
                 let color = match status.dot {
-                    SyncDot::Grey => Color32::from_rgb(150, 150, 150),
-                    SyncDot::Orange => Color32::from_rgb(230, 145, 35),
-                    SyncDot::Green => Color32::from_rgb(52, 170, 85),
+                    SyncDot::Grey => None,
+                    SyncDot::Orange => Some(Color32::from_rgb(230, 145, 35)),
+                    SyncDot::Green => Some(Color32::from_rgb(52, 170, 85)),
                 };
-                let at = pos2(title_rect.right() + 7.0, hr.center().y);
-                ui.painter().circle_filled(at, 3.5, color);
-                ui.interact(Rect::from_center_size(at, vec2(14.0, 14.0)), ui.id().with("grid-destination-dot"), Sense::hover())
-                    .on_hover_text(format!("{}: {}", crate::i18n::tr("Destination"), status.label));
+                if let Some(color) = color {
+                    let at = pos2(title_rect.right() + 7.0, hr.center().y);
+                    ui.painter().circle_filled(at, 3.5, color);
+                    ui.interact(Rect::from_center_size(at, vec2(14.0, 14.0)), ui.id().with("grid-destination-dot"), Sense::hover())
+                        .on_hover_text(format!("{}: {}", crate::i18n::tr("Destination"), status.label));
+                }
             }
             if title != full {
                 ui.interact(title_rect, ui.id().with("grid-title"), Sense::hover()).on_hover_text(full);
