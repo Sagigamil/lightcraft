@@ -1780,12 +1780,12 @@ impl eframe::App for App {
                     }
                 }
                 let sync_button = ui.button("Sync to UGREEN");
-                lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSync", sync_button.rect);
+                lightcraft_ui_egui::widgets::register(ui, "button:ugreenSync", sync_button.rect);
                 if sync_button.clicked() {
                     sync_ugreen = true;
                 }
                 let settings_button = ui.button("UGREEN Settings");
-                lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenSettings", settings_button.rect);
+                lightcraft_ui_egui::widgets::register(ui, "button:ugreenSettings", settings_button.rect);
                 if settings_button.clicked() {
                     self.ugreen_ui.open = true;
                 }
@@ -1901,7 +1901,7 @@ impl eframe::App for App {
                 }
                 if retry {
                     let retry_button = ui.button("Retry sync");
-                    lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenRetry", retry_button.rect);
+                    lightcraft_ui_egui::widgets::register(ui, "button:ugreenRetry", retry_button.rect);
                     if retry_button.clicked()
                         && let Err(e) = self.sync_album_to_ugreen(album.0)
                     {
@@ -1922,7 +1922,7 @@ impl eframe::App for App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("{active} album(s) · {} / {} · ↑ {}{eta}", size_text(completed), size_text(total), speed_text(self.speed)));
                     let pause_button = ui.button("Pause all");
-                    lightcraft_ui_egui::widgets::register(ui.ctx(), "button:ugreenPause", pause_button.rect);
+                    lightcraft_ui_egui::widgets::register(ui, "button:ugreenPause", pause_button.rect);
                     if pause_button.clicked() {
                         self.pause_all_albums();
                     }

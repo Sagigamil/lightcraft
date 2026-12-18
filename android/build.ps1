@@ -195,6 +195,8 @@ try {
         'MobileSAM' { @('mobilesam') }
     }
     foreach ($edition in $editions) { Build-Edition $edition }
+} finally {
+    [Environment]::SetEnvironmentVariable($key, $oldLinker, 'Process')
     [Environment]::SetEnvironmentVariable($ccKey, $oldCc, 'Process')
     [Environment]::SetEnvironmentVariable($cxxKey, $oldCxx, 'Process')
     [Environment]::SetEnvironmentVariable($arKey, $oldAr, 'Process')

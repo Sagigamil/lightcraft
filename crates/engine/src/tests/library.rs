@@ -229,6 +229,8 @@ fn the_shown_library_folder_survives_reopen() {
         "2026-01-01T10:00:00",
     );
     s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    // (a command call makes the queued record durable, as any command does)
+    s.execute("library.info", &json!({})).unwrap();
     s.execute("library.source", &json!({"kind": "libraryFolder", "path": "/pics/trip"})).unwrap();
     s.save_view();
     drop(s);
@@ -914,5 +916,56 @@ fn the_hold_of_the_view_is_kept_with_the_library_and_holds_nothing_over_from_ano
     s.execute("library.filter", &json!({"rating": 0, "flag": "none"})).unwrap();
     assert!(!s.visible_cloned().contains(&id));
     s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Android setup: a photo whose original is a `content://` document (its grid tile must be read
+/// from the device, never over the network) that also has a verified NAS copy. Its tiny image is
+/// rendered once and then comes from the library's disk cache, so closing and reopening the app
+/// shows the grid without reading a single original.
+#[test]
+fn a_local_original_keeps_its_grid_thumbnail_on_disk() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = temp_dir("thumbs-local");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = open(&dir, false);
+    let r = reads.clone();
+    s.media.file_loader = Some(Arc::new(move |path: &str, _edge, _with| {
+        assert_eq!(path, "content://photos/1", "the local document is read, not the NAS copy");
+        r.fetch_add(1, Ordering::SeqCst);
+        Ok((lightcraft_raster::Rgb32f::new(1024, 768), lightcraft_pipeline::SourceInfo::default()))
+    }));
+    let mut p = lightcraft_catalog::Photo::new(
+        lightcraft_catalog::PhotoId(1),
+        lightcraft_catalog::Source::File { path: "content://photos/1".into() },
+        "IMG_0001.jpg",
+        "JPEG",
+        1024,
+        768,
+        "2026-12-01",
+    );
+    p.file_size = 4096;
+    p.content_hash = Some("sha256-of-the-original".into());
+    p.fallback = Some(lightcraft_catalog::Source::File { path: "ugreen://nas/volume1/LightCraft/Trip/originals/a.jpg".into() });
+    s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    // (a command call makes the queued record durable, as any command does)
+    s.execute("library.info", &json!({})).unwrap();
+    let first = s.thumb_job(lightcraft_catalog::PhotoId(1), 230).unwrap().run();
+    assert!(first.rendered.is_ok());
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "the first tile decodes the local original once");
+    drop(s);
+
+    let mut s = open(&dir, false);
+    let r = reads.clone();
+    s.media.file_loader = Some(Arc::new(move |_path: &str, _edge, _with| {
+        r.fetch_add(1, Ordering::SeqCst);
+        Ok((lightcraft_raster::Rgb32f::new(1024, 768), lightcraft_pipeline::SourceInfo::default()))
+    }));
+    let again = s.thumb_job(lightcraft_catalog::PhotoId(1), 240).unwrap().run();
+    assert!(again.rendered.is_ok());
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "the reopened app shows it from the disk cache");
+    let info = s.execute("library.info", &json!({})).unwrap();
+    assert!(info["cache"]["disk"]["hits"].as_u64().is_some_and(|n| n >= 1), "{info}");
     let _ = std::fs::remove_dir_all(&dir);
 }
