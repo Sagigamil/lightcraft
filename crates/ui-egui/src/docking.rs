@@ -186,18 +186,18 @@ fn docked(left: f32, right: f32) -> Workspace {
 /// A tablet is too narrow for Tools and Presets side by side: they share one column as tabs.
 #[cfg(target_os = "android")]
 fn docked(left: f32, right: f32) -> Workspace {
-    let start = Node::Dock { side: Side::Start, columns: vec![column(Panel::Library, left)] };
-    let tabbed = Column::new(vec![Group::new(vec![Panel::Tools, Panel::Presets], 0)], right);
-    let end = Node::Dock { side: Side::End, columns: vec![tabbed] };
-    Workspace::new(Layout {
-        root: Some(split(
-            SplitAxis::Horizontal,
+    let start = Node::dock(DockEdge::Start, vec![column(Panel::Library, left)]);
+    let tabbed = Column::new(vec![Group::new(vec![Panel::Tools, Panel::Presets], 0)]).with_width(right);
+    let end = Node::dock(DockEdge::End, vec![tabbed]);
+    Workspace::new(Layout::new(
+        Some(split(
+            Axis::X,
             SplitSize::FixedFirst(left),
             start,
-            split(SplitAxis::Horizontal, SplitSize::FixedSecond(right), tabs(Panel::Canvas), end),
+            split(Axis::X, SplitSize::FixedSecond(right), tabs(Panel::Canvas), end),
         )),
-        floating: Vec::new(),
-    })
+        Vec::new(),
+    ))
 }
 
 pub fn default_workspace() -> Workspace {
@@ -471,15 +471,6 @@ fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), Str
         let mut next = workspace.clone();
         for (panel, visible) in panels {
             set_visible(&mut next, panel, visible)?;
-        }
-        // A tablet is too narrow for a Presets column of its own: it opens as a tab in the Tools
-        // column, never where a wider screen remembered it.
-        #[cfg(target_os = "android")]
-        if app.ui.presets && !next.layout().contains(&Panel::Presets) {
-            let location = home(&next.layout(), Panel::Presets);
-            if let Some((_, remembered)) = next.hidden.iter_mut().find(|(panel, _)| *panel == Panel::Presets) {
-                *remembered = location;
-            }
         }
         *workspace = next;
     }

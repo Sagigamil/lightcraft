@@ -6,6 +6,7 @@ use lightcraft_engine::{
     Session,
     import::{ImportJob, ImportOptions, Prepared, commit_prepared},
 };
+use lightcraft_ui_egui::panels::notices::{NOT_IMPORTED, Notice, SETTINGS_FILE_PROBLEM, SYNC_PROBLEM};
 use lightcraft_ui_egui::{LightcraftApp, Services, UiState};
 use serde_json::{Value, json};
 use std::{
@@ -497,7 +498,10 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             Ok(ui) => inner.ui = ui.sanitized(),
             Err(e) => {
                 store.write_atomic("ui.corrupt.json", &saved).map_err(|e| e.to_string())?;
-                inner.notices.push(format!("Saved layout could not be read; preserved ui.corrupt.json: {e}"));
+                inner.notices.push(Notice::new(
+                    SETTINGS_FILE_PROBLEM,
+                    format!("Saved layout could not be read; preserved ui.corrupt.json: {e}"),
+                ));
             }
         }
     } else {
@@ -1345,7 +1349,7 @@ impl App {
                                     ),
                                 );
                                 for name in skipped {
-                                    self.inner.notices.push(format!("Can't read the original of {name}"));
+                                    self.inner.notices.push(Notice::new(SYNC_PROBLEM, format!("Can't read the original of {name}")));
                                 }
                             }
                         }
@@ -1483,6 +1487,7 @@ impl App {
                                 file_name: name.clone(),
                                 source: p.source.clone(),
                                 format: None,
+                                kind: None,
                             })
                         })
                         .collect();
@@ -1505,7 +1510,7 @@ impl App {
                     };
                     self.inner.toast(ctx, text);
                     for (_, error) in report.failed {
-                        self.inner.notices.push(error);
+                        self.inner.notices.push(Notice::new(NOT_IMPORTED, error));
                     }
                     if let Err(e) = self.save() {
                         self.inner.toast_error(ctx, e);

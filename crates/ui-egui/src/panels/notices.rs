@@ -25,6 +25,8 @@ pub const LIBRARY_NOT_LOCKED: &str = "Library not locked";
 pub const LIBRARY_NOT_OPENED: &str = "Library not opened";
 /// Heading of a notice that a file or folder asked for at launch was not imported.
 pub const NOT_IMPORTED: &str = "Not imported";
+/// Heading of a notice about photos a sync or import could not carry over whole.
+pub const SYNC_PROBLEM: &str = "Sync problem";
 /// Heading of the low-disk notice.
 pub const DRIVE_ALMOST_FULL: &str = "Drive almost full";
 /// Heading of a notice about the graphics processor or the window's graphics.
