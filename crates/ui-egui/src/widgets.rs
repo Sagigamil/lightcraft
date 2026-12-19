@@ -1225,3 +1225,33 @@ pub fn loading_spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, color
     p.add(egui::Shape::line(points, egui::Stroke::new(1.6, color)));
     p.ctx().request_repaint();
 }
+
+/// Where the primary press began, in points (kept in the context's temp data).
+const PRESS_ORIGIN: &str = "lc-press-origin";
+/// How far a press may travel and still be a tap, in points: a finger's wobble, not a scroll.
+pub(crate) const TAP_SLOP: f32 = 8.0;
+
+/// Note where a press began, from the host's raw input and before the pass draws. A widget cannot
+/// ask egui for it once the press is released, and egui-winit sends `PointerGone` right after a
+/// touch release.
+pub(crate) fn track_press(ctx: &egui::Context, raw: &egui::RawInput) {
+    for event in &raw.events {
+        if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } = event {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(PRESS_ORIGIN), (pos.x, pos.y)));
+        }
+    }
+}
+
+/// Did the press that ended this pass travel further than a tap? A scroll or a swipe that starts
+/// on a row or a photo must not select or apply it, whatever the widget's own click response says
+/// (a touch drag is not a click, and the framework's slop is a mouse's). Only a pointer release
+/// consults this, so a keyboard or AccessKit activation is never mistaken for a drag.
+pub(crate) fn press_moved(ctx: &egui::Context) -> bool {
+    let (released, pos) = ctx.input(|i| (i.pointer.any_released(), i.pointer.interact_pos()));
+    if !released {
+        return false;
+    }
+    let Some((x, y)) = ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::new(PRESS_ORIGIN))) else { return false };
+    // `interact_pos`, not `latest_pos`: it still holds the release position after `PointerGone`.
+    pos.is_some_and(|p| egui::pos2(x, y).distance(p) > TAP_SLOP)
+}

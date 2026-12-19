@@ -1,11 +1,15 @@
 ﻿//! The Android host draws its own bar above the app's window, then the whole LightCraft window.
-//! Two things this pinned down, both visible on the tablet:
+//! It also has no mouse: a finger both taps and scrolls, so a press's travel decides which.
+//!
+//! Three things these pin down, all seen on the tablet:
 //!
 //! - The window shell mounts to the viewport whatever the host reserved, so it painted its chrome
 //!   over the host's bar and pushed the top bar under the system status bar. A host that reserved
 //!   room gets the embedded shell at that room instead.
 //! - One frame must run each slot and the body once. A second run doubles the UI pass, which a
 //!   tablet shows as lag; the counters live in `app::shell`.
+//! - A press that travels is a scroll, not a tap: without this the grid never scrolled (the cell
+//!   took the finger for a photo drag) and a scroll over the presets applied the row it started on.
 
 use crate::headless::HeadlessView;
 use crate::{LightcraftApp, Services};
@@ -73,4 +77,76 @@ fn one_frame_draws_each_slot_and_the_body_once() {
     assert_eq!(runs(&crate::app::RUNS_TITLE), frames, "the title slot ran once per frame");
     assert_eq!(runs(&crate::app::RUNS_TOOLS), frames, "the tool slot ran once per frame");
     assert_eq!(runs(&crate::app::RUNS_BODY), frames, "the body ran once per frame");
+}
+
+/// One pass of a bare context with `events`, so the helpers read the input a real frame would.
+fn pass(ctx: &egui::Context, events: Vec<egui::Event>, time: f64) {
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+        time: Some(time),
+        events,
+        ..Default::default()
+    };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+    crate::widgets::track_press(ctx, &raw);
+    let mut out = ctx.run_ui(raw, |ui| {
+        ui.label("field");
+    });
+    // no host applies the font atlas delta in this bare context
+    out.textures_delta.clear();
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn a_press_that_travels_is_a_scroll_not_a_tap() {
+    for (travel, tap) in [(0.0, true), (3.0, true), (40.0, false), (120.0, false)] {
+        let ctx = egui::Context::default();
+        let from = egui::pos2(100.0, 100.0);
+        let to = egui::pos2(100.0 + travel, 100.0);
+        // the press, then the finger's travel, then the release: a real drag spans frames
+        pass(&ctx, vec![egui::Event::PointerMoved(from), button(from, true)], 0.0);
+        pass(&ctx, vec![egui::Event::PointerMoved(to)], 1.0 / 60.0);
+        pass(&ctx, vec![egui::Event::PointerMoved(to), button(to, false)], 2.0 / 60.0);
+        assert_eq!(!crate::widgets::press_moved(&ctx), tap, "travel {travel} points");
+    }
+}
+
+#[test]
+fn a_release_with_no_press_this_pass_is_not_a_drag() {
+    let ctx = egui::Context::default();
+    let at = egui::pos2(50.0, 50.0);
+    pass(&ctx, vec![button(at, false)], 0.0);
+    assert!(!crate::widgets::press_moved(&ctx), "a keyboard or AccessKit activation is a click");
+}
+
+#[test]
+fn probe_album_field_caret_ids() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut view = HeadlessView::new();
+    let mut frame = 0u64;
+    let mut step = |app: &mut LightcraftApp, view: &mut HeadlessView, events: Vec<egui::Event>| {
+        app.install_framework(&view.ctx);
+        let raw = HeadlessView::raw_input(egui::vec2(1200.0, 800.0), 1.0, frame as f64 / 60.0, events);
+        view.run(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        frame += 1;
+    };
+    app.run("dialog.newAlbum", serde_json::json!({})).expect("dialog");
+    for _ in 0..6 {
+        step(&mut app, &mut view, vec![]);
+    }
+    step(&mut app, &mut view, vec![egui::Event::Text("Hello".into())]);
+    let ctx = &view.ctx;
+    let focused = ctx.memory(|m| m.focused());
+    let rec = craft::ui::runtime::focus::focused_rec(ctx);
+    let caret = |i: egui::Id| egui::text_edit::TextEditState::load(ctx, i).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
+    eprintln!("focused caret={:?}", focused.and_then(caret));
+    if let Some(rec) = rec {
+        eprintln!("stop.id caret={:?} stop.root caret={:?}", caret(rec.stop.id), caret(rec.stop.root));
+    }
 }

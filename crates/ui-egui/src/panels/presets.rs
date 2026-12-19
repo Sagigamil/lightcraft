@@ -265,7 +265,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if !measuring {
                     if let Some(change) = shown.open {
                         ui.data_mut(|d| d.insert_temp(open_id, change.open));
-                    } else if craft::ui::contract::clicked(&resp) {
+                    } else if craft::ui::contract::clicked(&resp) && !crate::widgets::press_moved(ui.ctx()) {
                         ui.data_mut(|d| d.insert_temp(open_id, !open));
                     }
                 }
@@ -333,8 +333,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     }
                     // the release that ends carrying a keyword or photos is their drop, not a pick of the preset under it
                     let carrying = app.ui.dragging_keyword.is_some() || app.ui.dragging_photos.is_some() || crate::widgets::carrying(ui.ctx());
+                    // Scrolling the list starts with a finger on a row: that finger's travel says
+                    // it was not a pick, or a scroll would apply the preset it passed over.
                     if !measuring
                         && !carrying
+                        && !crate::widgets::press_moved(ui.ctx())
                         && craft::ui::contract::clicked(&resp)
                         && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok()
                     {

@@ -1551,7 +1551,13 @@ impl App {
         // egui), and a keyboard that believes the field is empty sends no (or zero) deletes. Give
         // it the caret position so Backspace and word-delete see text of the right length.
         let model = wanted.then(|| text_field_model(ctx)).flatten();
-        if self.ime_wanted != Some(wanted) || tapped_inside || model != self.ime_model {
+        // While the keyboard is up the model goes out every frame: ImeView drops an update that
+        // arrives mid-composition (`applyModel` returns while the keyboard composes), so a model
+        // sent only on change left its buffer stale once the composition ended, and the next
+        // Backspace then deleted nothing ("it works only sometimes"). With the keyboard down, only
+        // the change that hides it is sent.
+        let changed = self.ime_wanted != Some(wanted) || tapped_inside || model != self.ime_model;
+        if changed || wanted {
             self.ime_wanted = Some(wanted);
             self.ime_model = model;
             let mut request = json!({"op": "keyboard", "visible": wanted});

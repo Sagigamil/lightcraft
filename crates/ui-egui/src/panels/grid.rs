@@ -855,8 +855,13 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
     let spoken = cell_description(app, &photo);
+    // A touch screen scrolls the grid with the finger it already has: a cell that senses drag
+    // takes that finger for a photo drag, and the grid never scrolls. A tap opens the photo
+    // instead (see `cell_interaction`), as the loupe's touch UI does.
+    let target = host::Target::new(spoken).selected(selected);
+    let target = if app.ui.touch_ui { target } else { target.drag() };
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing
-    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, host::Target::new(spoken).drag().selected(selected)));
+    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
     if let Some(resp) = &resp {
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
         super::second::thumbnail(app, id, resp);
@@ -1008,14 +1013,16 @@ fn cell_interaction(
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.clicked() {
+        if resp.clicked() && !crate::widgets::press_moved(ui.ctx()) {
             let has = photo.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k));
             let key = if has { "removeKeywords" } else { "addKeywords" };
             let _ = app.run("photo.setMeta", json!({"ids": [id.0], key: [k]}));
         }
         return;
     }
-    if resp.clicked() {
+    // A scroll that starts on a photo is not a click on it: where the finger travelled says so on
+    // release (a touch drag is not a click, whatever the framework's mouse-sized slop allows).
+    if resp.clicked() && !crate::widgets::press_moved(ui.ctx()) {
         let m = ui.input(|i| i.modifiers);
         let mode = if m.shift {
             "range"
@@ -1025,6 +1032,11 @@ fn cell_interaction(
             "replace"
         };
         let _ = app.run("library.select", json!({"ids": [id.0], "mode": mode}));
+        // A tap on a touch screen opens the photo, as Lightroom mobile does (a mouse keeps the
+        // double-click, and a drag scrolls the grid instead).
+        if app.ui.touch_ui {
+            let _ = app.run("view.detail", json!({}));
+        }
     }
     if resp.double_clicked() {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
