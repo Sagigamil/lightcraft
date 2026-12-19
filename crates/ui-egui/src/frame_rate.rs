@@ -140,6 +140,10 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
             app.perf.logic_ms,
             app.perf.frame_ms
         ),
+        format!(
+            "logic: prep {:.0} + polls {:.0} + pumps {:.0} ms",
+            app.perf.prep_ms, app.perf.polls_ms, app.perf.pumps_ms
+        ),
         format!("render frame {:.1} ms", app.renderer.last_main_ms),
         match window {
             Some(t) => format!("render window {:.1} ms", t.ms),

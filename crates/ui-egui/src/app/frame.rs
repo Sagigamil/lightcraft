@@ -78,7 +78,16 @@ impl LightcraftApp {
     /// monotonic app clock, so a hidden `run_logic` keeps it advancing and a second layout pass is
     /// a no-op rather than a duplicate.
     pub(super) fn logic_background(&mut self, ctx: &egui::Context) {
-        self.background_prep(ctx);
+        // A finger on the glass wants the next frame now. Preparing previews and the background
+        // pumps (denoise index, faces, defringe, place lookups) are optional work: they wait for
+        // the gesture to end instead of sharing the frame with it. On a tablet that is the
+        // difference between a drag that follows and one that lags a third of a second a frame.
+        let touching = ctx.input(|i| i.pointer.any_down());
+        let t = monotonic_ms();
+        if !touching {
+            self.background_prep(ctx);
+        }
+        self.perf.prep_ms = monotonic_ms() - t;
         panels::notices::logic(self, ctx);
         // closing the window (or Quit) with changes only in memory: retry, else ask first
         if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
@@ -98,11 +107,13 @@ impl LightcraftApp {
         }
         self.renderer.measure_scope = self.ui.scopes.front();
         self.renderer.scope_region = self.ui.scope_region;
+        let t = monotonic_ms();
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
+        self.perf.polls_ms = monotonic_ms() - t;
         // Import commits batches and must not run twice in one host frame. The first layout pass
         // and a hidden logic tick both report pass index 0; a second pass reports 1. A wall-clock
         // gate cannot express that (a slow discarded first pass would re-run it).
@@ -122,12 +133,16 @@ impl LightcraftApp {
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
         self.slideshow_tick(ctx, now);
-        panels::denoise::pump_background(self, ctx, now);
+        let t = monotonic_ms();
         self.prep_index_wake(ctx, now);
-        panels::aidefringe::pump_background(self, ctx, now);
-        panels::faces::pump_background(self, ctx, now);
-        panels::locations::pump(self, ctx, now);
-        focus_scan::pump(self, ctx, now);
+        if !touching {
+            panels::denoise::pump_background(self, ctx, now);
+            panels::aidefringe::pump_background(self, ctx, now);
+            panels::faces::pump_background(self, ctx, now);
+            panels::locations::pump(self, ctx, now);
+            focus_scan::pump(self, ctx, now);
+        }
+        self.perf.pumps_ms = monotonic_ms() - t;
         // auto import: list the watched folder every few seconds (on a worker thread: it may be on
         // a network share), then import what's new like any import (also on a worker thread)
         // a folder that couldn't be read stops being one once another is watched (or none)

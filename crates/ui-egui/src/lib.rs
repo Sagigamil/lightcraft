@@ -137,6 +137,11 @@ pub struct Perf {
     /// the host reports it (eframe's `cpu_usage`); `None` without a host report (headless).
     pub host_frame_ms: Option<f64>,
     pub fps: f64,
+    /// The last logic pass split: preparing previews, the engine's polls, and the background pumps
+    /// (denoise, faces, defringe, locations, focus). A tablet shows in them what a desktop hides.
+    pub prep_ms: f64,
+    pub polls_ms: f64,
+    pub pumps_ms: f64,
 }
 
 /// Why quitting stopped to ask first (`panels::notices`).
