@@ -265,3 +265,31 @@ fn the_web_tour_names_export_alone_not_the_desktop_print_menu() {
     assert_eq!(welcome_opening(4, "File › Export… · File › Print…", Some("Ctrl+P"), false), "File › Export… · File › Print… (Ctrl+P).");
     assert_eq!(welcome_opening(4, "File › Export… · File › Print…", None, false), "File › Export… · File › Print…");
 }
+
+fn touch_tap(h: &mut Headless, at: egui::Pos2, same_frame: bool) {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let start = Event::Touch { device_id: TouchDeviceId(0), id: TouchId(1), phase: TouchPhase::Start, pos: at, force: None };
+    let press = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let release = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let end = Event::Touch { device_id: TouchDeviceId(0), id: TouchId(1), phase: TouchPhase::End, pos: at, force: None };
+    h.events.extend([Event::PointerMoved(at), start, press]);
+    if same_frame {
+        h.events.extend([end.clone(), release.clone(), Event::PointerGone]);
+    }
+    h.step();
+    if !same_frame {
+        h.events.extend([release, end, Event::PointerGone]);
+    }
+    h.step();
+    h.step();
+}
+
+#[test]
+fn a_touch_tap_on_next_advances_the_tour() {
+    for same_frame in [false, true] {
+        let mut h = tour(0);
+        let at = crate::control::widget_rect(&h.app, "button:welcomeNext").expect("next button").center();
+        touch_tap(&mut h, at, same_frame);
+        assert_eq!(page_of(&h), Some(1), "same_frame={same_frame}: {:?}", h.app.ui.dialog);
+    }
+}

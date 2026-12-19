@@ -541,6 +541,10 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 inner = inner.with_control(crate::control_server::start(7980, cc.egui_ctx.clone()));
             }
             let ctx = cc.egui_ctx.clone();
+            // The framework runtime must be installed before this context's first pass: it routes
+            // pointer and touch input to the dialog layers and mounts the app shell (the desktop
+            // and web hosts do the same). Without it the UI draws but nothing is clickable.
+            inner.try_install_framework(&cc.egui_ctx)?;
             inner.session.media.availability.run_in_background(Arc::new(move || ctx.request_repaint()));
             let mut folder = ugreen.folder();
             if folder.is_empty() {
