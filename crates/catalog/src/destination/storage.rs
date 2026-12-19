@@ -41,8 +41,16 @@ pub trait DestinationStorage: Send + Sync {
         Ok(self.list(path)?.into_iter().map(|name| (name, 0)).collect())
     }
 }
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 pub fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
 }
 pub fn hash_stream(reader: &mut dyn Read) -> Result<(u64, String)> {
     let mut hash = Sha256::new();
@@ -57,7 +65,7 @@ pub fn hash_stream(reader: &mut dyn Read) -> Result<(u64, String)> {
         total = total.checked_add(n as u64).ok_or_else(|| Error::Invalid("Object size overflow".into()))?;
         hash.update(bytes);
     }
-    Ok((total, format!("{:x}", hash.finalize())))
+    Ok((total, hex(&hash.finalize())))
 }
 pub fn read_metadata(storage: &dyn DestinationStorage, path: &str) -> Result<Vec<u8>> {
     validate_path(path)?;
@@ -86,7 +94,7 @@ pub fn copy_verified(storage: &mut dyn DestinationStorage, path: &str, source: &
     validate_path(path)?;
     let mut reader = HashReader { inner: source, hash: Sha256::new(), size: 0 };
     storage.write_new(path, &mut reader)?;
-    let expected = (reader.size, format!("{:x}", reader.hash.finalize()));
+    let expected = (reader.size, hex(&reader.hash.finalize()));
     if hash_stream(storage.read(path)?.as_mut())? != expected {
         return Err(Error::Checksum(path.into()));
     }

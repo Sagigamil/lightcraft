@@ -39,3 +39,7 @@ client.ini
 /tools/ai/mobilesam/*.bin
 # local build trees
 /build/
+# Checked out inside the workspace by the shared nightly workflows (craft-common-actions).
+/.nightly-tools
+/.nightly-input
+/craft-i18n

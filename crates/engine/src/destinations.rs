@@ -1484,6 +1484,7 @@ impl Session {
                 file_name: photo.file_name.clone(),
                 source: Source::File { path: fallback.clone() },
                 format: None,
+                kind: None,
             });
             ops.push(Op::SetFallback { id: bound.catalog_id, source: None });
             remove.push((bound.catalog_id.0, file.to_path_buf()));
