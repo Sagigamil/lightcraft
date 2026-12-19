@@ -65,7 +65,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         sidebar_title(app, ui);
         let counts = app.caches.counts(&app.session.catalog);
         let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
-        egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        // The framework lists take a finger's vertical drag for a row drag (range select), so egui's
+        // own drag-to-scroll never owns it and the panel would not move. On a touch screen the panel
+        // scrolls by the finger's own travel, and the scroll area's drag is turned off so the two
+        // cannot count the same finger twice.
+        let touch = app.ui.touch_ui;
+        let source = if touch {
+            egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() }
+        } else {
+            egui::scroll_area::ScrollSource::default()
+        };
+        egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).scroll_source(source).show_viewport(ui, |ui, viewport| {
+            if touch
+                && ui.input(|i| i.pointer.any_down())
+            {
+                let delta = ui.input(|i| i.pointer.delta());
+                if delta != egui::Vec2::ZERO {
+                    // (offset runs against the pointer: a finger moving down moves the list down)
+                    ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
+                }
+            }
             #[cfg(test)]
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
             drag_auto_scroll(app, ui);
