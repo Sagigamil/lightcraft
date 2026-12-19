@@ -1714,18 +1714,25 @@ impl eframe::App for App {
                 Err(e) => self.inner.toast_error(ctx, e),
             }
         }
-        if self.last_save.elapsed() >= Duration::from_secs(1)
+        // Writing the state file is cheap, but it still lands in a frame: on a tablet that is a
+        // hitch under the finger, once a second. Save when the screen is still (three seconds is
+        // plenty of work to lose), and never in the middle of a touch.
+        if self.touches == 0
+            && self.last_save.elapsed() >= Duration::from_secs(3)
             && let Err(e) = self.save()
         {
             self.inner.toast_error(ctx, e);
             self.last_save = Instant::now();
         }
-        ctx.request_repaint_after(if self.ime_wanted == Some(true) {
-            // The soft keyboard's edits arrive as events polled once per frame; a keyboard frame
-            // rate keeps typing responsive (100 ms made each character visibly lag).
+        ctx.request_repaint_after(if self.ime_wanted == Some(true) || self.touches > 0 {
+            // The soft keyboard's edits arrive as events polled once per frame, and a finger that
+            // is down wants the next frame now: a display frame rate keeps both responsive.
             Duration::from_millis(16)
         } else {
-            Duration::from_millis(100)
+            // Idle, a few wakes a second are enough to keep activity and sync progress current.
+            // Repainting at a display frame rate while nothing moves kept the tablet hot, and a
+            // hot device throttles every gesture.
+            Duration::from_millis(250)
         });
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -1827,6 +1834,11 @@ impl eframe::App for App {
                 }
                 if ui.button(if self.inner.ui.fullscreen { "Restore Panels" } else { "Fullscreen" }).clicked() {
                     self.inner.ui.fullscreen = !self.inner.ui.fullscreen;
+                }
+                // Debug ▸ Frame Rate: the frame time split between the UI thread and the wait for
+                // the display, to tell a slow layout from a slow surface on this device.
+                if ui.button("FPS").clicked() {
+                    let _ = self.inner.run("view.frameRate", json!({}));
                 }
                 if self.importing.is_some() {
                     ui.spinner();

@@ -20,6 +20,8 @@ mod shell;
 
 pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
+pub(crate) use shell::{RUNS_BODY, RUNS_TITLE, RUNS_TOOLS};
+#[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;

@@ -12,6 +12,15 @@ use std::sync::{Arc, LazyLock};
 
 use super::LightcraftApp;
 
+/// Test-only: how many times one frame ran the title slot, the tool slot and the body. A window
+/// shell runs each once; a second run doubles the whole UI pass, which a tablet shows as lag.
+#[cfg(test)]
+pub(crate) static RUNS_TITLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static RUNS_TOOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static RUNS_BODY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Sizes describe existing chrome, not a second persisted layout. Keep one Arc for the SDK's
 /// token cache. Dock widths and resize gestures remain in `UiState::docking`.
 static SIZES: LazyLock<Arc<craft::theme::AppSizes>> =
@@ -90,6 +99,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     return;
                 }
                 ui.set_style(host_style.clone());
+                #[cfg(test)]
+                RUNS_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::panels::topbar::show(app, ui);
             },
         )
@@ -101,6 +112,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     return;
                 }
                 ui.set_style(host_style.clone());
+                #[cfg(test)]
+                RUNS_TOOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
             },
         )
@@ -109,6 +122,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 return;
             }
             ui.set_style(host_style.clone());
+            #[cfg(test)]
+            RUNS_BODY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::panels::library_problem::banner(app, ui);
             let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| crate::docking::show(app, ui));
