@@ -1,7 +1,12 @@
 param(
     [ValidateSet('Debug','Release')][string]$Configuration = 'Release',
     [ValidateSet('All','Lite','SAM3','MobileSAM')][string]$Edition = 'All',
-    [ValidateSet('arm64-v8a','x86_64')][string]$Abi = 'arm64-v8a'
+    [ValidateSet('arm64-v8a','x86_64')][string]$Abi = 'arm64-v8a',
+    # Reuse the native QNN glue already built in app/src/<edition>/jniLibs (libmobilesam.so, the
+    # QNN runtime libs) instead of rebuilding it: the C++ has not changed, and the runtime libs
+    # must match the QNN release the model contexts were compiled with, not whichever SDK is on
+    # this machine. Rust and the APK are still built.
+    [switch]$SkipNative
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
@@ -89,7 +94,7 @@ function Build-Edition([string]$edition) {
         # the app's native library directory (Android forbids dlopen from app data), so they
         # are jniLibs; useLegacyPackaging extracts them at install time.
         $script:QnnSdk = $env:QNN_SDK_ROOT
-        if (-not $script:QnnSdk) {
+        if (-not $script:QnnSdk -and -not $SkipNative) {
             throw "Set QNN_SDK_ROOT to the QAIRT/QNN SDK (for example ...\qairt\2.50.0.260828) to build the AI editions."
         }
         $libs = Join-Path $script:QnnSdk 'lib/aarch64-android'
@@ -146,15 +151,19 @@ function Build-Edition([string]$edition) {
         }
 
         if ($edition -eq 'mobilesam') {
-            Write-Output '=== Building the MobileSAM runner ==='
-            $mobileBuild = Join-Path $repo 'build/mobilesam_android'
-            Invoke-Native 'cmake' @('-S', (Join-Path $repo 'tools/ai/mobilesam'), '-B', $mobileBuild,
-                "-DCMAKE_TOOLCHAIN_FILE=$legacyToolchain", '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-29',
-                "-DQNN_SDK_ROOT=$script:QnnSdk", '-G', 'Ninja')
-            Invoke-Native 'cmake' @('--build', $mobileBuild, '-j', '8')
-            Copy-Item -LiteralPath (Join-Path $mobileBuild 'libmobilesam.so') -Destination (Join-Path $dest 'libmobilesam.so') -Force
-            Invoke-Native (Join-Path $bin 'llvm-strip.exe') @('--strip-debug', (Join-Path $dest 'libmobilesam.so'))
-            Copy-QnnLibs $libs @('libQnnHtp.so','libQnnHtpV81Stub.so','libQnnCpu.so') $dest
+            if ($SkipNative) {
+                Write-Output '=== Reusing the built MobileSAM runner and QNN runtime libraries ==='
+            } else {
+                Write-Output '=== Building the MobileSAM runner ==='
+                $mobileBuild = Join-Path $repo 'build/mobilesam_android'
+                Invoke-Native 'cmake' @('-S', (Join-Path $repo 'tools/ai/mobilesam'), '-B', $mobileBuild,
+                    "-DCMAKE_TOOLCHAIN_FILE=$legacyToolchain", '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-29',
+                    "-DQNN_SDK_ROOT=$script:QnnSdk", '-G', 'Ninja')
+                Invoke-Native 'cmake' @('--build', $mobileBuild, '-j', '8')
+                Copy-Item -LiteralPath (Join-Path $mobileBuild 'libmobilesam.so') -Destination (Join-Path $dest 'libmobilesam.so') -Force
+                Invoke-Native (Join-Path $bin 'llvm-strip.exe') @('--strip-debug', (Join-Path $dest 'libmobilesam.so'))
+                Copy-QnnLibs $libs @('libQnnHtp.so','libQnnHtpV81Stub.so','libQnnCpu.so') $dest
+            }
 
             $manifestSource = Join-Path $repo 'tools/ai/mobilesam/manifest.json'
             Copy-Item -LiteralPath $manifestSource -Destination (Join-Path $qnnAssets 'manifest.json') -Force

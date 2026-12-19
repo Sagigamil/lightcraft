@@ -1037,7 +1037,9 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         note_row_height(ui, salt, first.rect.height());
     }
     let shown = list_shown(ui, &out, source, selected, counts, &style);
-    let mut events = list_events(&out, source);
+    // A scroll that starts on a row is not a tap on it: the release says so by how far the finger
+    // travelled (otherwise the album under the finger opens and the list never scrolls).
+    let mut events = list_events(&out, source, !crate::widgets::press_moved(ui.ctx()));
     // the menu opens from a row's triangle too (the list reports a request for the row itself only)
     let secondary = ui.input(|i| if i.pointer.button_clicked(egui::PointerButton::Secondary) { i.pointer.interact_pos() } else { None });
     if let Some(at) = secondary {
@@ -1109,15 +1111,17 @@ fn register_row(ui: &egui::Ui, item: &SideRow, rect: Rect, pinned: &Pinned, chos
 }
 
 /// What the list reported that the sidebar acts on: a click, a triangle, a request for a menu.
-fn list_events<E>(out: &CollectionResponse<String, E>, source: &SideRows) -> Vec<SideEvent> {
+fn list_events<E>(out: &CollectionResponse<String, E>, source: &SideRows, tapped: bool) -> Vec<SideEvent> {
     let known = |key: &String| source.index.get(key).is_some_and(|at| source.rows[*at].fill.is_none());
     let mut events = Vec::new();
     for event in &out.events {
         match event {
-            CollectionEvent::Open(change) if known(&change.key) && source.rows[source.index[&change.key]].group => {
+            // (`tapped`: a press that travelled is a scroll, so it neither opens the album under
+            // the finger nor folds the group it started on)
+            CollectionEvent::Open(change) if tapped && known(&change.key) && source.rows[source.index[&change.key]].group => {
                 events.push(SideEvent::Open { key: change.key.clone(), open: change.open });
             }
-            CollectionEvent::Activate(key) if known(key) => events.push(SideEvent::Activate(key.clone())),
+            CollectionEvent::Activate(key) if tapped && known(key) => events.push(SideEvent::Activate(key.clone())),
             CollectionEvent::ContextMenu(request) if known(&request.key) => {
                 events.push(SideEvent::Menu { key: request.key.clone(), at: request.at });
             }

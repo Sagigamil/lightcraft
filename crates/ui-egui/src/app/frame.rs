@@ -78,13 +78,27 @@ impl LightcraftApp {
     /// monotonic app clock, so a hidden `run_logic` keeps it advancing and a second layout pass is
     /// a no-op rather than a duplicate.
     pub(super) fn logic_background(&mut self, ctx: &egui::Context) {
-        // A finger on the glass wants the next frame now. Preparing previews and the background
-        // pumps (denoise index, faces, defringe, place lookups) are optional work: they wait for
-        // the gesture to end instead of sharing the frame with it. On a tablet that is the
-        // difference between a drag that follows and one that lags a third of a second a frame.
-        let touching = ctx.input(|i| i.pointer.any_down());
+        // A finger on the glass, its fling, and the bounce a scroll settles with all want the next
+        // frame now. Preparing previews and the background pumps (denoise index, faces, defringe,
+        // place lookups) are optional work: they wait until the motion has settled instead of
+        // sharing the frame with it (a bounce-back otherwise ran at the prep's pace, a third of a
+        // second a frame). On a tablet that is the difference between a list that follows the
+        // finger and one that lags.
+        let now = self.tick_now();
+        let motion = ctx.input(|i| {
+            i.pointer.any_down()
+                || i.pointer.any_released()
+                || i.smooth_scroll_delta != egui::Vec2::ZERO
+                || i.pointer.velocity().length() > 1.0
+        });
+        let settle_id = egui::Id::new("lc-background-settled");
+        let settled_until = ctx.data(|d| d.get_temp::<f64>(settle_id)).unwrap_or(0.0);
+        let busy = motion || now < settled_until;
+        if motion {
+            ctx.data_mut(|d| d.insert_temp(settle_id, now + 0.45));
+        }
         let t = monotonic_ms();
-        if !touching {
+        if !busy {
             self.background_prep(ctx);
         }
         self.perf.prep_ms = monotonic_ms() - t;
@@ -93,7 +107,6 @@ impl LightcraftApp {
         if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        let now = self.tick_now();
         self.drain_control(ctx);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
@@ -135,7 +148,7 @@ impl LightcraftApp {
         self.slideshow_tick(ctx, now);
         let t = monotonic_ms();
         self.prep_index_wake(ctx, now);
-        if !touching {
+        if !busy {
             panels::denoise::pump_background(self, ctx, now);
             panels::aidefringe::pump_background(self, ctx, now);
             panels::faces::pump_background(self, ctx, now);

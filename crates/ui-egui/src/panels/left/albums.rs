@@ -35,7 +35,10 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     let target = app.session.target_album.filter(|t| cat.album(*t).is_some()).or_else(|| cat.quick_collection());
     flatten(app, ui, &kids, &counts, target, None, 0, &open_to, &mut rows, &mut meta, None);
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
-    let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
+    // A touch screen scrolls the list with the finger it already has: rows that sense drag take
+    // that finger for an album drag, and the list never scrolls (a tap still opens the album).
+    let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref());
+    let spec = if app.ui.touch_ui { spec } else { spec.album_drag() };
     let out = side_list(ui, spec, rows);
     let mut request = None;
     for event in &out.events {
