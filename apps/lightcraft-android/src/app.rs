@@ -215,6 +215,9 @@ struct App {
     /// Events from the text-field menu, delivered at the start of the next frame (the menu is
     /// drawn after the fields have already handled this frame's input).
     ime_pending: Vec<egui::Event>,
+    /// Renders that stay on the window's GPU (see `screen`), installed once the engine has adopted
+    /// the window's device: until then renders come back as pixels, as they always did.
+    screen_textures: Option<Box<dyn lightcraft_ui_egui::render::ScreenTextures>>,
     /// An AI model extraction failure to show once (the copy runs off the UI thread).
     model_error: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -564,8 +567,16 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 auto_sync: true,
                 ..Default::default()
             };
+            // Renders on the window's GPU instead of a second Vulkan device whose results are
+            // copied back pixel by pixel (see `screen`). The engine adopts the device on its own
+            // thread; `ui` installs the texture sink once it has.
+            let screen_textures = cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|rs| super::screen::adopt_window_device(rs, &cc.egui_ctx));
             Ok(Box::new(App {
                 inner,
+                screen_textures,
                 bridge,
                 ugreen,
                 ugreen_ui,
@@ -1771,7 +1782,17 @@ impl eframe::App for App {
         }
         self.inner.raw_input_hook(ctx, raw);
     }
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // The frame-rate readout's "UI CPU": what this host spent on the frame, measured by
+        // eframe as the desktop host measures it.
+        self.inner.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
+        // A GPU renderer that adopted the window's device hands its textures to the window's
+        // renderer once, instead of copying every finished view back as pixels.
+        if lightcraft_engine::gpu::on_window_device()
+            && let Some(textures) = self.screen_textures.take()
+        {
+            self.inner.renderer.set_screen_textures(textures);
+        }
         let ctx = ui.ctx().clone();
         let mut sync_ugreen = false;
         egui::Panel::top("android-storage").show(ui, |ui| {
