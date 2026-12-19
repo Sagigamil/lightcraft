@@ -1526,6 +1526,25 @@ fn loupe_margin(fullscreen: bool, crop_tool: bool) -> f32 {
 }
 
 
+/// Whether the file name's spinner should run: what is shown is a stand-in and a render for it is
+/// still on its way. The engine marks a *prepared view render* `quick` too — its pixels come from
+/// the preview cache — but that one is the picture, not a stand-in: spinning for it never stopped
+/// (the tablet opened photos from the prepared previews, so the spinner stayed on forever).
+fn is_loading(shown: Option<Option<lightcraft_engine::media::QuickSource>>, pending: bool, failed: bool) -> bool {
+    if failed {
+        // the failure message tells its own story
+        return false;
+    }
+    match shown {
+        // no picture of this photo yet
+        None => true,
+        // the photo's own render, or a prepared view render of its settings
+        Some(None) | Some(Some(lightcraft_engine::media::QuickSource::Cached)) => false,
+        // an embedded or thumbnail-level stand-in: loading only while a render is still coming
+        Some(Some(_)) => pending,
+    }
+}
+
 /// The opened photo's file name at the canvas' top left, shown when the info overlay is off so
 /// the photo is always identifiable (full-screen, or on touch devices with no overlay toggle).
 fn filename_overlay(ui: &egui::Ui, p: &egui::Painter, canvas: Rect, name: &str, device: bool, cloud: crate::widgets::CloudMark, loading: bool) {
@@ -1583,8 +1602,8 @@ fn photo_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
         let id = o.photo.id;
         // a stand-in (the thumbnail) is shown while the real render is on its way: spin next to
         // the name, but not when that render failed (the failure message tells its own story)
-        let loading = app.renderer.failure_of(Slot::Main, id).is_none()
-            && app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id || t.quick.is_some());
+        let shown = app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id).map(|t| t.quick);
+        let loading = is_loading(shown, app.renderer.is_pending(Slot::Main), app.renderer.failure_of(Slot::Main, id).is_some());
         let cloud = if lightcraft_engine::destinations::photo_uploading(id) {
             crate::widgets::CloudMark::Uploading
         } else if app.session.photo_unreadable(id) {
@@ -2487,6 +2506,19 @@ mod tests {
                 assert_eq!(image.width.max(image.height), prepared_long);
             }
         }
+    }
+
+    /// A prepared view render is marked `quick` too, but it is the picture: the file name's spinner
+    /// stops when it arrives (opening photos from the prepared previews used to leave it on).
+    #[test]
+    fn a_prepared_view_render_stops_the_file_name_spinner() {
+        use lightcraft_engine::media::QuickSource;
+        assert!(super::is_loading(None, true, false), "no picture yet");
+        assert!(!super::is_loading(Some(Some(QuickSource::Cached)), false, false), "a prepared view is the picture");
+        assert!(super::is_loading(Some(Some(QuickSource::Small)), true, false), "a stand-in with a render coming");
+        assert!(!super::is_loading(Some(Some(QuickSource::Small)), false, false), "a stand-in with nothing coming");
+        assert!(!super::is_loading(Some(None), false, false), "the photo's own render");
+        assert!(!super::is_loading(None, true, true), "a failed render says so itself");
     }
 
     /// An undersized view under the job's own key is rejected, with the display fit and the
