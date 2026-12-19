@@ -1,4 +1,4 @@
-//! Framework-owned window geometry over LightCraft's live regions.
+﻿//! Framework-owned window geometry over LightCraft's live regions.
 //!
 //! The shell owns the title/search bar, tool rail and remaining workspace rectangle. The
 //! existing docking workspace is still the only saved panel arrangement; its callbacks own
@@ -69,7 +69,15 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Reservations use intrinsic frame/content metrics. Running legacy panels to measure would
     // register phantom hits and handle real input twice, at different origins.
     let host_style = ui.style().clone();
-    AppShell::new(WindowKey::main())
+    // A host may keep room above the window's own shell (the Android host draws its file, sync and
+    // settings bar there). A window shell mounts to the viewport whatever it is shown in, so it
+    // painted its chrome across that room: the host's bar vanished and the top bar sat under the
+    // system status bar. A host that reserved room gets the embedded form, which fills the room it
+    // is given instead.
+    let room = ui.available_rect_before_wrap();
+    let hosted = room.top() > ui.max_rect().top() + 0.5;
+    let shell = if hosted { AppShell::embedded(WindowKey::main()) } else { AppShell::new(WindowKey::main()) };
+    let shell = shell
         .screen_mode(Bind::given(ScreenMode::Standard))
         .allow_reveal(false)
         .edge_reveal(false)
@@ -104,8 +112,12 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             crate::panels::library_problem::banner(app, ui);
             let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| crate::docking::show(app, ui));
-        })
-        .show(ui, app);
+        });
+    if hosted {
+        shell.show_at(ui, room, app);
+    } else {
+        shell.show(ui, app);
+    }
 }
 
 #[cfg(test)]

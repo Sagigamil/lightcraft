@@ -1769,9 +1769,11 @@ impl eframe::App for App {
         let mut sync_ugreen = false;
         egui::Panel::top("android-storage").show(ui, |ui| {
             // NativeActivity may composite the status bar over the surface even
-            // when decor fitting is enabled. Reserve its typical inset here so
-            // the toolbar is visible and receives taps at the same coordinates.
-            ui.add_space(28.0);
+            // when decor fitting is enabled. Reserve its inset here so the
+            // toolbar is visible and receives taps at the same coordinates; the
+            // app's own window takes what is left below it (see `shell::show`).
+            let inset = (ctx.content_rect().top() - ctx.viewport_rect().top()).max(0.0);
+            ui.add_space(inset.max(28.0));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open Folder").clicked() {
                     self.request(&ctx, json!({"op":"open", "recursive":self.recursive}));
@@ -1780,6 +1782,15 @@ impl eframe::App for App {
                     self.request(&ctx, json!({"op":"refresh", "recursive":self.recursive}));
                 }
                 ui.checkbox(&mut self.recursive, "Subfolders");
+                // The window's own top bar hides under a narrow tablet layout and its sidebar
+                // toggle is a small target: give the two side panels a plain way in and out.
+                if ui.button("Albums").clicked() && !self.inner.ui.left_panel {
+                    let _ = self.inner.run("view.leftPanel", json!({}));
+                }
+                let right_closed = self.inner.ui.right == lightcraft_ui_egui::state::RightPanel::None;
+                if ui.button("Edit Panel").clicked() && right_closed {
+                    let _ = self.inner.run("view.rightPanel", json!({}));
+                }
                 if ui.button("Sync Album").clicked() {
                     if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
                         self.destination_pick = Some(DestinationPick::Sync(id.0));
