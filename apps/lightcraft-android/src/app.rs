@@ -213,10 +213,14 @@ struct App {
     touch_origins: Vec<(egui::TouchId, egui::Pos2)>,
     /// A finger has travelled since the first one went down: the touches are a drag, not a tap.
     touches_moved: bool,
+    /// The last tap on a develop slider's knob (its control, when, where): a second one resets it.
+    last_slider_tap: Option<(String, f64, egui::Pos2)>,
+    /// The rest of a double tap on a knob, whose finger is withheld while the reset lands.
+    slider_swallow: Option<egui::TouchId>,
     /// A finger on a develop slider: the touch, its control and the row's rect. Its touches are
     /// withheld from the raw input (the framework's slider reads them and jumped to the track's end)
     /// and the value is set here instead (	ouch_slider).
-    slider_touch: Option<(egui::TouchId, String, egui::Rect)>,
+    slider_touch: Option<(egui::TouchId, String, egui::Rect, Option<(f32, f64)>)>,
     /// Where that finger is now and what its drag is, for 	ouch_slider.
     slider_phase: lightcraft_ui_egui::TouchDrag,
     slider_at: egui::Pos2,
@@ -629,6 +633,8 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 touches: 0,
                 touch_origins: Vec::new(),
                 touches_moved: false,
+                last_slider_tap: None,
+                slider_swallow: None,
                 slider_touch: None,
                 slider_phase: lightcraft_ui_egui::TouchDrag::End,
                 slider_at: egui::Pos2::ZERO,
@@ -1771,8 +1777,8 @@ impl eframe::App for App {
         self.inner.logic(ctx);
         // A finger on a develop slider sets the value where it is, one undo step for the gesture.
         // Before the panels draw, so the thumb is on the finger in this very frame.
-        if let Some((_, id, rect)) = self.slider_touch.clone() {
-            self.inner.touch_slider(&id, rect, self.slider_at, self.slider_phase);
+        if let Some((_, id, rect, anchor)) = self.slider_touch.clone() {
+            self.inner.touch_slider(&id, rect, self.slider_at, self.slider_phase, anchor);
             if self.slider_phase == lightcraft_ui_egui::TouchDrag::End {
                 self.slider_touch = None;
             }
@@ -1849,22 +1855,52 @@ impl eframe::App for App {
         // itself and took the release at the end of the track. Withhold that finger's touches from
         // the raw input and set the value here instead (after the panels draw, in ui).
         let mut events = Vec::with_capacity(raw.events.len());
+        let touch_time = raw.time.unwrap_or(0.0);
         for event in raw.events.drain(..) {
             if let egui::Event::Touch { id, phase, pos, .. } = &event {
-                if self.slider_touch.as_ref().is_none_or(|(finger, _, _)| finger == id) {
+                // After a double tap on the knob the rest of that tap is the reset's: withheld like
+                // the drag it began, so nothing moves the value again.
+                if self.slider_swallow == Some(*id) {
+                    if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                        self.slider_swallow = None;
+                    }
+                    ctx.request_repaint();
+                    continue;
+                }
+                if self.slider_touch.as_ref().is_none_or(|(finger, ..)| finger == id) {
                     if let egui::TouchPhase::Start = phase
                         && let Some((name, rect)) = self.inner.slider_at(*pos)
                     {
-                        self.slider_touch = Some((*id, name.to_string(), rect));
+                        let name = name.to_string();
+                        // A second tap on the knob within half a second puts the control back to its
+                        // default, as the framework's double click does on a mouse.
+                        let knob = self.inner.placed_rect(&format!("sliderThumb:{name}")).map(|r| r.center());
+                        let on_knob = knob.is_some_and(|at| at.distance(*pos) <= 18.0);
+                        let again = on_knob
+                            && self
+                                .last_slider_tap
+                                .as_ref()
+                                .is_some_and(|(last, when, at)| last == &name && touch_time - when <= 0.5 && at.distance(*pos) <= 22.0);
+                        if again {
+                            self.inner.reset_slider(&name);
+                            self.last_slider_tap = None;
+                            self.slider_swallow = Some(*id);
+                            continue;
+                        }
+                        self.last_slider_tap = on_knob.then(|| (name.clone(), touch_time, *pos));
+                        let anchor = knob
+                            .filter(|_| on_knob)
+                            .map(|centre| (centre.x, self.inner.slider_value(&name).unwrap_or(0.0)));
+                        self.slider_touch = Some((*id, name, rect, anchor));
                     }
-                    if self.slider_touch.as_ref().is_some_and(|(finger, _, _)| finger == id) {
+                    if self.slider_touch.as_ref().is_some_and(|(finger, ..)| finger == id) {
                         self.slider_phase = match phase {
                             egui::TouchPhase::Start => lightcraft_ui_egui::TouchDrag::Start,
                             egui::TouchPhase::Move => lightcraft_ui_egui::TouchDrag::Move,
                             egui::TouchPhase::End | egui::TouchPhase::Cancel => lightcraft_ui_egui::TouchDrag::End,
                         };
                         self.slider_at = *pos;
-                        // a finger that is down wants the next frame now, as 	ouches would ask
+                        // a finger that is down wants the next frame now, as `touches` would ask
                         ctx.request_repaint();
                         continue;
                     }
@@ -1873,7 +1909,9 @@ impl eframe::App for App {
             // A finger on a slider is the slider's: the pointer events egui-winit makes for the
             // same touch would scroll the panel under it (and the framework's own slider), so they
             // go with the touch while that finger is down.
-            if self.slider_touch.is_some() && matches!(event, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }) {
+            if (self.slider_touch.is_some() || self.slider_swallow.is_some())
+                && matches!(event, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. })
+            {
                 continue;
             }
             events.push(event);
