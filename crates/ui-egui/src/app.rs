@@ -77,6 +77,11 @@ impl LightcraftApp {
             .any(|(name, rect)| !(name.starts_with("panel:") || name.starts_with("region:")) && rect.contains(at))
     }
 
+    /// Where a widget was drawn in the last completed pass (the registry the control channel reports).
+    pub fn placed_rect(&self, id: &str) -> Option<egui::Rect> {
+        self.widgets.iter().rev().find(|(name, _)| name == id).map(|(_, rect)| *rect)
+    }
+
     /// The develop slider under `at`: its control's id and the rect of its row, whose middle span is
     /// the track.
     pub fn slider_at(&self, at: egui::Pos2) -> Option<(&str, egui::Rect)> {
@@ -87,11 +92,25 @@ impl LightcraftApp {
             .map(|(name, rect)| (&name["slider:".len()..], *rect))
     }
 
+    /// Put a develop slider back to its default, as a double tap on its knob does (one undo step).
+    pub fn reset_slider(&mut self, id: &str) {
+        let Some(spec) = lightcraft_develop::controls::find(id) else { return };
+        let _ = self.run("develop.beginInteraction", json!({ "label": spec.label }));
+        let _ = self.run("develop.set", json!({ "control": id, "value": spec.default }));
+        let _ = self.run("develop.endInteraction", json!({}));
+    }
+
     /// A finger on a develop slider: `drag` says whether it began at `at`, is moving there now, or
     /// ended. The value follows the finger as a click there sets it, one undo step for the gesture. The
     /// framework's slider reads touches itself and took the release at the end of the track, so the host
     /// withholds the finger's touches from it (see the Android host) and adds the value here instead.
-    pub fn touch_slider(&mut self, id: &str, rect: egui::Rect, at: egui::Pos2, drag: TouchDrag) {
+    pub fn slider_value(&self, id: &str) -> Option<f64> {
+        let photo = self.session.active()?;
+        let d = self.session.develop_of(photo)?;
+        lightcraft_develop::controls::get(&d, id)
+    }
+
+    pub fn touch_slider(&mut self, id: &str, rect: egui::Rect, at: egui::Pos2, drag: TouchDrag, anchor: Option<(f32, f64)>) {
         let Some(spec) = lightcraft_develop::controls::find(id) else { return };
         match drag {
             TouchDrag::Start => {
@@ -104,8 +123,19 @@ impl LightcraftApp {
         let half = 5.0_f32.min(rect.width() * 0.5);
         let left = rect.left() + half;
         let span = (rect.width() - 2.0 * half).max(1.0);
-        let fraction = f64::from(((at.x - left) / span).clamp(0.0, 1.0));
-        let value = spec.value_at_on(fraction, self.ui.settings.temp_scale);
+        // A finger that took the knob moves the value by its travel (so a tap on the knob leaves it
+        // as it is); a finger on the track jumps to where it is, as a click there does.
+        let value = match anchor {
+            Some((from, base)) => {
+                // the value the knob had when the finger took it, moved by the finger's travel
+                let range = spec.max - spec.min;
+                base + f64::from((at.x - from) / span) * range
+            }
+            None => {
+                let fraction = f64::from(((at.x - left) / span).clamp(0.0, 1.0));
+                spec.value_at_on(fraction, self.ui.settings.temp_scale)
+            }
+        };
         let _ = self.run("develop.set", json!({ "control": id, "value": value }));
         if drag == TouchDrag::End {
             let _ = self.run("develop.endInteraction", json!({}));
