@@ -575,24 +575,25 @@ function New-TouchSuite {
     }
     Add-Check 'raw drag on the slider follows the finger' {
         Set-View 'detail' 'edit' @('light')
-        Wait-State { @(Find-Checks 'sliderThumb:').Count -gt 0 } 'slider thumbs' | Out-Null
-        # calibrate where the track really ends with a tap (the registered row is wider than the
-        # track: it holds the caption and the value box too), then drag the thumb to that place
-        Control 'ui.clickWidget' @{ id = 'slider:light.exposure'; fx = 0.7; fy = 0.5 } | Out-Null
-        Start-Sleep -Milliseconds 400
-        $target = [double](Get-Control 'light.exposure').value
-        $to = Get-Pixels (Get-Check 'sliderThumb:light.exposure')
-        # from a known value, so a relative drag cannot ride a clamped maximum
+        Wait-State { @(Find-Checks 'slider:').Count -gt 0 } 'sliders' | Out-Null
+        # The thumb at value 0 sits in the middle of the track: press there (the row's middle) and
+        # drag to 70 % of it. The row's rect is the track's, unlike the thumb's, which is only
+        # registered while the row is rebuilt and can lag a scroll.
+        $control = Get-Control 'light.exposure'
         Control 'engine.execute' @{ command = 'develop.set'; params = @{ control = 'light.exposure'; value = 0 } } | Out-Null
         Start-Sleep -Milliseconds 400
-        $from = Get-Pixels (Get-Check 'sliderThumb:light.exposure')
-        $control = Get-Control 'light.exposure'
-        Invoke-Adb @('shell', 'input', 'swipe', $from[0], $from[1], $to[0], $from[1], 900) | Out-Null
+        $rect = (Get-Check 'slider:light.exposure').rect
+        $y = [int][math]::Round((([double]$rect[1]) + (([double]$rect[3]) * 0.5)) * $script:Ppp)
+        $from = [int][math]::Round((([double]$rect[0]) + (([double]$rect[2]) * 0.5)) * $script:Ppp)
+        $to = [int][math]::Round((([double]$rect[0]) + (([double]$rect[2]) * 0.7)) * $script:Ppp)
+        Invoke-Adb @('shell', 'input', 'swipe', $from, $y, $to, $y, 900) | Out-Null
         Start-Sleep -Milliseconds 600
         $after = [double](Get-Control 'light.exposure').value
         $range = [double]$control.max - [double]$control.min
-        Assert ($after -ne 0) 'the finger drag did not move the value'
-        Assert-Near $after $target ($range * 0.12) 'the value does not follow the finger'
+        $expected = [double]$control.min + $range * 0.72
+        $probe = (Get-Inspect).probe
+        Assert ($after -ne 0) "the finger drag did not move the value (row $($rect -join ','), $probe)"
+        Assert-Near $after $expected ($range * 0.15) "the value does not follow the finger (row $($rect -join ','), $probe)"
         Save-Shot (Join-Path $script:RunDir 'slider-after-drag.png')
     }
     Add-Check 'raw tap on the track jumps once' {

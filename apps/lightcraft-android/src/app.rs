@@ -184,6 +184,10 @@ struct App {
     sync_started: Instant,
     /// Last soft-keyboard state sent to Android; `None` forces one sync on the first frame.
     ime_wanted: Option<bool>,
+    /// How much of the window the soft keyboard covers, in points, and when it was last asked.
+    /// Android does not resize the window for the IME, so the app ends its viewport above it.
+    keyboard_inset: f32,
+    keyboard_inset_at: f64,
     /// Android's battery-optimization exemption: `None` until asked. Without it several OEM builds
     /// stop a foreground service soon after the screen locks.
     battery_exempt: Option<bool>,
@@ -598,6 +602,8 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 speed: 0.0,
                 sync_started: Instant::now(),
                 ime_wanted: None,
+                keyboard_inset: 0.0,
+                keyboard_inset_at: 0.0,
                 battery_exempt,
                 auto_rev: 0,
                 auto_at: None,
@@ -1704,6 +1710,24 @@ fn android_ime(ctx: &egui::Context, op: &Value) {
 /// Turn a touch gesture into the right-click a context menu opens from: release the primary press
 /// far away, so what it began on is not clicked, then click the secondary button where the finger
 /// was. Both go into this frame's input, so the menu opens in the same pass.
+/// How much of the window the soft keyboard covers, in points (`0` when it is down). The bridge is a
+/// JNI round trip, so it is asked four times a second rather than every frame.
+fn keyboard_inset(app: &mut App, ctx: &egui::Context) -> f32 {
+    let now = ctx.input(|i| i.time);
+    if now - app.keyboard_inset_at < 0.25 {
+        return app.keyboard_inset;
+    }
+    app.keyboard_inset_at = now;
+    let pixels = app
+        .bridge
+        .call(json!({"op": "keyboardInset"}))
+        .ok()
+        .and_then(|reply| reply.get("value").and_then(Value::as_f64))
+        .unwrap_or(0.0);
+    app.keyboard_inset = (pixels as f32) / ctx.pixels_per_point().max(0.5);
+    app.keyboard_inset
+}
+
 fn inject_context_menu(raw: &mut egui::RawInput, at: egui::Pos2) {
     let away = at + egui::vec2(5000.0, 5000.0);
     for (pos, button, pressed) in [
@@ -1787,6 +1811,15 @@ impl eframe::App for App {
         const TAP_SLOP: f32 = 12.0;
         /// How long a still finger must be held for its menu.
         const LONG_PRESS: f64 = 0.55;
+        // The keyboard covers the bottom of the window and Android does not resize the surface for it:
+        // end the app's viewport above the keyboard, so a dialog's field stays where it is typed.
+        if let Some(screen) = raw.screen_rect {
+            let inset = keyboard_inset(self, ctx);
+            if inset > 1.0 {
+                let bottom = (screen.max.y - inset).max(screen.min.y + 160.0);
+                raw.screen_rect = Some(egui::Rect::from_min_max(screen.min, egui::pos2(screen.max.x, bottom)));
+            }
+        }
         let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
         // A context menu opens from a right-click, which a tablet has no way to make: a finger held
         // still, and a tap with two fingers, both stand for it (as they do on a phone). The one
