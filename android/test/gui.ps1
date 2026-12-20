@@ -182,6 +182,29 @@ function Test-Port([int]$p) {
     }
 }
 
+# Whether the app itself answers on the control port. A TCP connect proves nothing: `adb forward`
+# accepts on the host even when nothing listens in the app (or when the app is still starting),
+# then closes the connection, and Test-Port reads that accept as Connected.
+function Test-ControlAnswers([int]$p) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync('127.0.0.1', $p)
+        if (-not $task.Wait(400) -or -not $client.Connected) { return $false }
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 1500
+        $writer = New-Object System.IO.StreamWriter($stream)
+        $writer.AutoFlush = $true
+        $writer.WriteLine('{"id":0,"method":"ui.inspect"}')
+        $reader = New-Object System.IO.StreamReader($stream)
+        $line = $reader.ReadLine()
+        return ($null -ne $line -and $line.TrimStart().StartsWith('{'))
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
 function Connect-Control([int]$p = $Port) {
     for ($i = 0; $i -lt ($WaitSeconds * 2); $i++) {
         if (Test-Port $p) {
@@ -862,7 +885,7 @@ Invoke-Adb @('forward', "tcp:$Port", "tcp:$Port") | Out-Null
 if ($ExpectNoControl) {
     $open = $false
     for ($i = 0; $i -lt 30; $i++) {
-        if (Test-Port $Port) { $open = $true; break }
+        if (Test-ControlAnswers $Port) { $open = $true; break }
         Start-Sleep -Milliseconds 300
     }
     if ($open) {
