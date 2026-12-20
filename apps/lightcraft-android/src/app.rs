@@ -1870,6 +1870,12 @@ impl eframe::App for App {
                     }
                 }
             }
+            // A finger on a slider is the slider's: the pointer events egui-winit makes for the
+            // same touch would scroll the panel under it (and the framework's own slider), so they
+            // go with the touch while that finger is down.
+            if self.slider_touch.is_some() && matches!(event, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }) {
+                continue;
+            }
             events.push(event);
         }
         raw.events = events;
