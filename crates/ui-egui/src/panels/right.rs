@@ -98,7 +98,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             super::scopes::show(app, ui, id);
         }
         // each panel keeps its own scroll position: Edit is where it was after Masking or Crop
+        let touch = app.ui.touch_ui;
         let mut area = egui::ScrollArea::vertical().id_salt(scroll_salt(app.ui.right)).auto_shrink([false, false]);
+        if touch {
+            // A finger on a slider's thumb (or the curve) is that control's drag: egui's
+            // drag-to-scroll took it first, so a slider could be tapped but never dragged. The
+            // panel scrolls by the finger itself below, from presses that begin off the controls.
+            area = area.scroll_source(egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                ..Default::default()
+            });
+        }
         if let Some(offset) = held {
             area = area.vertical_scroll_offset(offset);
         }
@@ -119,6 +129,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         let scrolled = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            // The panel follows the finger itself, from a press that began off its controls (a
+            // header, a label, empty space): on a slider's thumb or the curve that finger is the
+            // control's drag, and must not move the panel as well.
+            if touch {
+                let (down, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.press_origin()));
+                let visible = ui.clip_rect();
+                if down
+                    && let Some(at) = origin.filter(|at| visible.contains(*at))
+                    && !app.over_control(at)
+                {
+                    let delta = ui.input(|i| i.pointer.delta());
+                    if delta != egui::Vec2::ZERO {
+                        ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
+                    }
+                }
+            }
             match app.ui.right {
                 RightPanel::Edit => super::edit::show(app, ui, id),
                 RightPanel::Profiles => super::profiles::show(app, ui, id),

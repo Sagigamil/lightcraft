@@ -58,6 +58,15 @@ impl LightcraftApp {
         self.next_widgets.iter().rev().find(|(name, _)| name == id).map(|(_, rect)| *rect)
     }
 
+    /// Whether a control the app registered (a slider, its thumb, a checkbox…) is under `at`. A
+    /// drag that begins there belongs to the control, not to a panel's scroll: a touch drag over a
+    /// slider must move it, which it could not while the panel's scroll area took the drag first.
+    pub fn over_control(&self, at: egui::Pos2) -> bool {
+        self.next_widgets
+            .iter()
+            .any(|(name, rect)| !(name.starts_with("panel:") || name.starts_with("region:")) && rect.contains(at))
+    }
+
     /// Installs the framework runtime before this context's first pass and supplies the shell's
     /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
     pub fn install_framework(&self, ctx: &egui::Context) {
