@@ -79,14 +79,33 @@ adb shell settings put global animator_duration_scale 0
 adb shell svc power stayon true
 ```
 
-Sanity checks before trusting the lane:
+Sanity checks before trusting the lane (all of these were true on the first boot here, 2026-12-20):
 
 - `adb shell getprop sys.boot_completed` returns `1`.
-- Install the Lite x86_64 build, start it, then take a picture the way `gui.ps1` does
-  (`adb shell screencap -p /sdcard/shot.png` then `adb pull /sdcard/shot.png`) and look: the
-  library must be drawn, not a black window. A black window means wgpu found no Vulkan; retry with
-  `-gpu swiftshader_indirect` (slower) and say so in the report.
+- `-no-window -gpu host` draws (the compositor reports the host's GPU through the emulator's
+  Vulkan/GLES translator), and `adb shell screencap -p` gives a real picture, not a black frame.
+  A black window means wgpu found no Vulkan; retry with `-gpu swiftshader_indirect` and say so.
+- `adb shell ime list -s` shows `com.android.inputmethod.latin` (the AOSP keyboard §4.4 needs).
 - **The emulator cannot test MobileSAM** (no Hexagon HTP, wrong ABI). That stays on the tablet.
+
+What the first run also showed, and `gui.ps1` now handles for you:
+
+- The first launch sits behind the system *"Allow LightCraft to send you notifications?"* dialog
+  and the app never draws. `adb shell pm grant com.lightcraft.android
+  android.permission.POST_NOTIFICATIONS` (the script's `Grant-Permissions`) clears it.
+- A fresh install opens on the Welcome card, and this image adds a *"library could not be
+  locked"* notice: an app on the emulator cannot `flock` its `catalog.lock` (the adb shell can,
+  the sandboxed app cannot), so the library opens unprotected. Harmless for tests — the script
+  dismisses Welcome and every notice (`button:welcomeSkip`, `button:noticeOk`).
+- The emulator starts empty. Import fixtures once (the AVD keeps them between runs):
+
+  ```powershell
+  .\android\test\fixtures.ps1 -Serial emulator-5554
+  # then, in the app: Open Folder -> Pictures -> lc-fixtures -> USE THIS FOLDER -> ALLOW
+  ```
+
+  The app scans the folder and the grid fills. `gui.ps1` also needs the app in the grid, which is
+  what its first checks do.
 
 ### 2.3 The real tablet over Wi-Fi
 
@@ -327,22 +346,41 @@ git status --short      # tree clean
 
 - Test by **widget id** (`ui.widgets`), never by pixel. The ids the catalogue uses:
   `thumb:<photo>`, `film:<photo>`, `source:album:<id>`, `source:local:<path>`, `slider:<control>`,
-  `sliderThumb:<control>`, `sliderField:<control>`, `text:<field>`, `button:<name>`,
-  `canvas:image`, `badge:<kind>:<id>`.
+  `sliderThumb:<control>`, `sliderField:<control>`, `field:<name>` (a dialog's text field, e.g.
+  `field:albumName`; settings fields are `text:<name>`), `button:<name>`, `dialog:window`,
+  `button:dialogOk` / `button:dialogCancel`, `canvas:image`, `badge:<kind>:<id>`.
+- Views are `photoGrid`, `squareGrid`, `detail`, `compare`, `survey`, `reference`, `people`,
+  `map` — `ui.set {"view": "grid"}` is refused, and the error lists them.
+- A dialog is not in `ui.inspect`'s `ui.dialog` by the time a request is answered (the framework's
+  overlay stack owns it): look for `dialog:window` instead.
+- On a touch build a single tap opens a photo; a mouse needs a double click. A harness that
+  switches views with `ui.set` used to turn touch mode off and break that — fixed in
+  `ui-egui::control` (see `tests/control_set_touch_mode.rs`).
 - If an id disappears, that is a finding: either the control was removed or the automation hook was.
 - New touch rule → one test in layer A (`android_host_probe` style) plus one row in §4.3.
 - New text field → add it to the §4.4 list; the list is the field inventory.
 - Keep the suite under ~10 minutes; anything slower belongs in `Panels`.
 
-## 9. Status of this harness
+## 9. Status of this harness (2026-12-20)
 
-- Layer A: exists and runs today (`cargo test -p lightcraft-ui-egui`), including the Android host
-  probe tests; `cargo test -p lightcraft-android` covers the pure gesture maths.
-- Layer B: the control server is already compiled into the Android host behind
-  `debug_assertions` / `feature = "control"` and bound to `127.0.0.1:7980`; `build.ps1 -Control`
-  and `android/test/gui.ps1` are new with this document. The harness's own plumbing (framing,
-  widget lookup, failure reporting, exit codes) passes `-SelfTest`; the first run against a real
-  app is still outstanding, so treat §4.1 as "implemented, unproven on device".
-- Layer C: the raw-input rows are the same code path as a finger, but no run has happened yet.
-- Emulator: **not installed yet** (§2.2 is the one-time cost: command-line tools + emulator +
-  `android-35;default;x86_64`, roughly 2 GB).
+The emulator (`lc-tablet`, x86_64 Android 35) is installed and the Lite x86_64 `-Control` build
+runs on it. Measured on that setup:
+
+- **Layer A**: the Android host probe tests already existed; `tests/control_set_touch_mode.rs` is
+  new, and `cargo test -p lightcraft-ui-egui` still needs one cold host compile to run here.
+- **Layer B**: `Smoke` 10 PASS + 1 SKIP (no album rows in a folder-imported library) in ~20 s of
+  checks; `Panels` 4 PASS. `-SelfTest` passes.
+- **Layer C**: five of seven raw checks pass — a finger tap opens a photo, a swipe on the panel
+  background scrolls it and leaves the sliders alone, a tap on the track jumps once, a held press
+  on a slider is not a menu, and the hardware Backspace deletes exactly one character per press.
+- **The slider drag fails, which is the reported bug reproduced**: any finger drag on a develop
+  slider (30 points, either direction, even vertical) leaves the value at **+5 (max)**, while a
+  tap at the same place sets the right value and a control-channel drag (`ui.dragWidget`) moves
+  it correctly. A touch drag therefore hands the slider a pointer position about `pixelsPerPoint`
+  times too far right; the check stays red until that is fixed.
+- Fixed along the way: `ui.set` used to reset `touch_ui` (a phone became a mouse: a tap only
+  selected); the harness's preflight now grants notifications and dismisses Welcome/notices
+  (§2.2), and `android/test/fixtures.ps1` seeds a library.
+
+Known limits: no multi-touch from `adb shell input` (§4.3), no MobileSAM on the emulator (§4.6),
+and the emulator's library cannot take its `catalog.lock` (§2.2).

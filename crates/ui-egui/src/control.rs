@@ -531,6 +531,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();
                     u.mask_create_open = app.ui.mask_create_open;
+                    // a touch screen stays one: the host sets this when it starts, and with it off
+                    // a tap on a grid cell only selects the photo instead of opening it
+                    u.touch_ui = app.ui.touch_ui;
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
