@@ -18,6 +18,7 @@ mod carried_right_click;
 mod carried_text_field_menu;
 mod color_mixer;
 mod compare;
+mod control_set_touch_mode;
 mod copy_paste_dialogs;
 mod covered_escape;
 mod crop_aspects;

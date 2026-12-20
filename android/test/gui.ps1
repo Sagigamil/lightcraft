@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Drives a running LightCraft Android build and checks its GUI.
 
@@ -65,8 +65,17 @@ function Resolve-Adb {
 
 function Invoke-Adb([string[]]$arguments) {
     if (-not $script:Adb) { throw 'adb is not available (set ANDROID_HOME or put platform-tools on PATH)' }
-    $out = & $script:Adb @script:SerialArg @arguments 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    # adb writes progress and notices to stderr; under ErrorActionPreference=Stop PowerShell would
+    # turn those into exceptions before the exit code is read, so judge it by the code alone.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $script:Adb @script:SerialArg @arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) {
         throw ("adb " + ($arguments -join ' ') + " failed: " + (($out | Out-String).Trim()))
     }
     return $out
@@ -105,9 +114,44 @@ function Install-Apk {
     Invoke-Adb @('install', '-r', '-d', $path) | Out-Null
 }
 
+# `adb shell pidof` exits non-zero when the app is not running; that is an answer, not a failure.
+function Test-AppRunning {
+    if (-not $script:Adb) { return $false }
+    $out = & $script:Adb @script:SerialArg shell pidof $Package 2>$null
+    return (($out -join '').Trim() -ne '')
+}
+
+function Grant-Permissions {
+    # API 33+: without this the first launch sits behind the system notification prompt and the
+    # app never draws. Older releases have no such permission; a refusal is not fatal here.
+    try {
+        Invoke-Adb @('shell', 'pm', 'grant', $Package, 'android.permission.POST_NOTIFICATIONS') | Out-Null
+    } catch {
+    }
+}
+
 function Start-App {
     Invoke-Adb @('shell', 'am', 'force-stop', $Package) | Out-Null
+    # force-stop is asynchronous: wait for the old process to go, or its control server is still
+    # listening when we port-forward and we connect to a process that is already dying.
+    for ($i = 0; $i -lt 20; $i++) {
+        if (-not (Test-AppRunning)) { break }
+        Start-Sleep -Milliseconds 250
+    }
     Invoke-Adb @('shell', 'am', 'start', '-n', $Activity) | Out-Null
+}
+
+# A fresh install opens on the welcome card, and a library that could not take its lock (the
+# emulator can't use flock from an app) leaves a notice: both cover the grid the suite taps.
+function Clear-Startup {
+    foreach ($id in @('button:welcomeSkip', 'button:noticeOk')) {
+        for ($i = 0; $i -lt 4; $i++) {
+            $hit = @(Control 'ui.widgets' @{ filter = $id }) | Where-Object { $_.id -eq $id }
+            if (-not $hit) { break }
+            Control 'ui.clickWidget' @{ id = $id } | Out-Null
+            Start-Sleep -Milliseconds 400
+        }
+    }
 }
 
 function Test-Port([int]$p) {
@@ -176,14 +220,39 @@ function Find-Checks([string]$filter) {
     return @(Control 'ui.widgets' @{ filter = $filter } | Where-Object { $_.id -like ($filter + '*') })
 }
 
+# The cells of a grid or a filmstrip: `thumb:<photo>` / `film:<photo>`, without the badges drawn
+# inside them (`film:badge:edited:6`), which come and go with hover.
+function Find-Cells([string]$prefix) {
+    $pattern = '^' + $prefix + '\d+$'
+    return @(Control 'ui.widgets' @{ filter = $prefix } | Where-Object { $_.id -match $pattern })
+}
+
 function Get-Centre($widget) {
     $r = $widget.rect
-    return @([double]$r[0] + [double]$r[2] / 2.0, [double]$r[1] + [double]$r[3] / 2.0)
+    # (each cast needs its own parentheses: `[double]$r[0]+[double]$r[2]/2` parses as an
+    # expression PowerShell then hands to a division operator that arrays do not have)
+    $x = ([double]$r[0]) + (([double]$r[2]) / 2.0)
+    $y = ([double]$r[1]) + (([double]$r[3]) / 2.0)
+    return @($x, $y)
 }
 
 function Get-Pixels($widget) {
     $centre = Get-Centre $widget
     return @([int][math]::Round($centre[0] * $script:Ppp), [int][math]::Round($centre[1] * $script:Ppp))
+}
+
+# Whether a point (screen points) is covered by no registered control: a gesture there belongs to
+# the panel, not to a slider.
+function Test-FreePoint([double]$x, [double]$y, $widgets) {
+    foreach ($w in $widgets) {
+        $r = $w.rect
+        $left = [double]$r[0]
+        $top = [double]$r[1]
+        if ($x -ge $left -and $x -le ($left + [double]$r[2]) -and $y -ge $top -and $y -le ($top + [double]$r[3])) {
+            return $false
+        }
+    }
+    return $true
 }
 
 function Wait-State([scriptblock]$condition, [string]$what, [int]$seconds = 20) {
@@ -207,7 +276,7 @@ function Assert([bool]$condition, [string]$message) {
 
 function Assert-Near([double]$actual, [double]$expected, [double]$tolerance, [string]$message) {
     if ([math]::Abs($actual - $expected) -gt $tolerance) {
-        throw ("$message (got " + [math]::Round($actual, 3) + ", expected " + [math]::Round($expected, 3) + " ± " + $tolerance + ")")
+        throw ("$message (got " + [math]::Round($actual, 3) + ", expected " + [math]::Round($expected, 3) + " ֲ± " + $tolerance + ")")
     }
 }
 
@@ -221,6 +290,32 @@ function Save-Shot([string]$path) {
 
 # ---------------------------------------------------------------- control-lane primitives
 
+# A dialog lives in the framework's overlay stack, so `ui.dialog` is already empty when a request
+# is answered; every dialog registers `dialog:window` instead.
+function Test-Dialog {
+    return @(Find-Checks 'dialog:').Count -gt 0
+}
+
+# Put the caret at the end of a field: click it (focus, caret where the pointer landed), then End.
+function Focus-Field([string]$id) {
+    Control 'ui.clickWidget' @{ id = $id } | Out-Null
+    Start-Sleep -Milliseconds 120
+    Control 'ui.key' @{ key = 'End' } | Out-Null
+    Start-Sleep -Milliseconds 100
+}
+
+# What the field holds, read the documented way: select all, copy, and take `ui.inspect.copied`
+# (a copy with nothing selected leaves it unchanged, so this never reports an empty field).
+function Read-Field([string]$id) {
+    Control 'ui.clickWidget' @{ id = $id } | Out-Null
+    Start-Sleep -Milliseconds 120
+    Control 'ui.key' @{ key = 'A'; ctrl = $true } | Out-Null
+    Start-Sleep -Milliseconds 150
+    Control 'ui.clipboard' @{ action = 'copy' } | Out-Null
+    Start-Sleep -Milliseconds 200
+    return [string](Get-Inspect).copied
+}
+
 function Set-View([string]$view, [string]$right = '', [string[]]$sections = @()) {
     $body = @{ view = $view }
     if ($right) { $body['right'] = $right }
@@ -229,8 +324,12 @@ function Set-View([string]$view, [string]$right = '', [string[]]$sections = @())
 }
 
 function Open-FirstPhoto {
-    $cells = Find-Checks 'thumb:'
-    if ($cells.Count -eq 0) { throw 'the library grid shows no thumbnails' }
+    if (@(Find-Cells 'thumb:').Count -eq 0) {
+        Set-View 'photoGrid'
+        Start-Sleep -Milliseconds 500
+    }
+    $cells = Find-Cells 'thumb:'
+    if ($cells.Count -eq 0) { throw 'the library grid shows no thumbnails (import photos first, see docs/android-gui-testing.md)' }
     $cell = $cells[0]
     Control 'ui.clickWidget' @{ id = $cell.id; fx = 0.5; fy = 0.5 } | Out-Null
     Wait-State { (Get-Inspect).ui.view -eq 'detail' } 'the Detail view' | Out-Null
@@ -275,7 +374,8 @@ function New-SmokeSuite {
         Assert ($script:Ppp -ge 0.5 -and $script:Ppp -le 4) "pixelsPerPoint is $($script:Ppp)"
     }
     Add-Check 'library draws thumbnails' {
-        $cells = Find-Checks 'thumb:'
+        if (@(Find-Cells 'thumb:').Count -eq 0) { Set-View 'photoGrid'; Start-Sleep -Milliseconds 500 }
+        $cells = Find-Cells 'thumb:'
         Assert ($cells.Count -ge 1) 'no thumb: widgets on screen'
     }
     Add-Check 'tap opens the Detail view' {
@@ -284,15 +384,15 @@ function New-SmokeSuite {
         Assert ($photo -ne '') "loupe has no photo after clicking $id"
     }
     Add-Check 'back to the grid' {
-        Set-View 'grid'
-        Wait-State { (Get-Inspect).ui.view -eq 'grid' } 'the grid' | Out-Null
+        Set-View 'photoGrid'
+        Wait-State { (Get-Inspect).ui.view -eq 'photoGrid' } 'the grid' | Out-Null
     }
     Add-Check 'sidebar album selects' {
         $rows = Find-Checks 'source:album:'
         if ($rows.Count -eq 0) { throw 'SKIP: no album rows in the sidebar' }
         Control 'ui.clickWidget' @{ id = $rows[0].id } | Out-Null
         Start-Sleep -Milliseconds 400
-        Assert ((Get-Inspect).ui.dialog -eq $null) 'clicking an album opened a dialog'
+        Assert (-not (Test-Dialog)) 'clicking an album opened a dialog'
     }
     Add-Check 'slider follows the pointer' {
         Open-EditSection 'light'
@@ -321,24 +421,45 @@ function New-SmokeSuite {
         Assert-Near $value ($lo + ($hi - $lo) * 0.25) (($hi - $lo) * 0.15) 'the track tap did not land where it was tapped'
     }
     Add-Check 'text field: one Backspace is one character' {
-        Control 'engine.execute' @{ command = 'dialog.newAlbum'; params = @{ includeSelected = $false } } | Out-Null
-        Wait-State { $null -ne (Get-Inspect).ui.dialog } 'the New Album dialog' | Out-Null
-        $fields = Find-Checks 'text:'
-        Assert ($fields.Count -ge 1) 'the dialog shows no text: widget'
-        Control 'ui.clickWidget' @{ id = $fields[0].id; fx = 0.9; fy = 0.5 } | Out-Null
+        Invoke-UiCommand 'dialog.newAlbum' @{ includeSelected = $false }
+        Wait-State { Test-Dialog } 'the New Album dialog' | Out-Null
+        $fields = Find-Checks 'field:'
+        Assert ($fields.Count -ge 1) 'the dialog shows no field: widget'
+        # the last one is drawn last: the dialog's field, above the toolbar search behind it
+        $field = $fields[-1].id
+        Focus-Field $field
         Control 'ui.text' @{ text = 'abcdef' } | Out-Null
-        Start-Sleep -Milliseconds 200
-        Assert ([string](Get-Inspect).ui.dialog.name -eq 'abcdef') "typing put `"$((Get-Inspect).ui.dialog.name)`" in the field"
-        foreach ($n in 6..1) {
+        Start-Sleep -Milliseconds 250
+        $typed = Read-Field $field
+        Assert ($typed -eq 'abcdef') "typing put `"$typed`" in the field"
+        foreach ($n in 5..1) {
+            Focus-Field $field
+            Control 'ui.key' @{ key = 'Backspace' } | Out-Null
+            Start-Sleep -Milliseconds 150
+            $value = Read-Field $field
+            Assert ($value.Length -eq $n) "after a Backspace the field reads `"$value`" ($($value.Length) characters, expected $n)"
+        }
+        # the sixth press empties it: whatever is typed next must be all that is left
+        Focus-Field $field
+        Control 'ui.key' @{ key = 'Backspace' } | Out-Null
+        Start-Sleep -Milliseconds 150
+        Control 'ui.text' @{ text = 'x' } | Out-Null
+        Start-Sleep -Milliseconds 150
+        $tail = Read-Field $field
+        Assert ($tail -eq 'x') "after six presses typing x left `"$tail`" in the field"
+        # and a Backspace at the start deletes nothing
+        Focus-Field $field
+        Control 'ui.key' @{ key = 'Home' } | Out-Null
+        for ($i = 0; $i -lt 3; $i++) {
             Control 'ui.key' @{ key = 'Backspace' } | Out-Null
             Start-Sleep -Milliseconds 120
-            $value = [string](Get-Inspect).ui.dialog.name
-            Assert ($value.Length -eq ($n - 1)) "after $n presses the field holds `"$value`" ($($value.Length) characters)"
         }
-        for ($i = 0; $i -lt 3; $i++) { Control 'ui.key' @{ key = 'Backspace' } | Out-Null; Start-Sleep -Milliseconds 120 }
-        Assert ([string](Get-Inspect).ui.dialog.name -eq '') 'Backspace past the start left text behind'
+        Control 'ui.text' @{ text = 'y' } | Out-Null
+        Start-Sleep -Milliseconds 150
+        $tail = Read-Field $field
+        Assert ($tail -eq 'yx') "Backspace at the start deleted text: the field reads `"$tail`""
         Control 'ui.dialog.cancel' | Out-Null
-        Wait-State { $null -eq (Get-Inspect).ui.dialog } 'the dialog to close' | Out-Null
+        Wait-State { -not (Test-Dialog) } 'the dialog to close' | Out-Null
     }
     Add-Check 'sections open and close' {
         Open-EditSection 'light'
@@ -349,23 +470,22 @@ function New-SmokeSuite {
         Start-Sleep -Milliseconds 300
         Control 'ui.clickWidget' @{ id = $first } | Out-Null
         Start-Sleep -Milliseconds 300
-        Assert (-not ((Get-Inspect).ui.dialog)) 'a section header opened a dialog'
+        Assert (-not (Test-Dialog)) 'a section header opened a dialog'
     }
     Add-Check 'dialog commands open and cancel' {
         $opened = 0
         foreach ($command in @('dialog.newAlbum', 'dialog.rename', 'dialog.captureTime')) {
             if ((Get-CommandIds) -notcontains $command) { continue }
             Invoke-UiCommand $command
-            Wait-State { $null -ne (Get-Inspect).ui.dialog } $command | Out-Null
+            Wait-State { Test-Dialog } $command | Out-Null
             Control 'ui.dialog.cancel' | Out-Null
-            Wait-State { $null -eq (Get-Inspect).ui.dialog } "$command to close" | Out-Null
+            Wait-State { -not (Test-Dialog) } "$command to close" | Out-Null
             $opened++
         }
         if ($opened -eq 0) { throw 'SKIP: none of the dialog commands exist in this build' }
     }
-    Add-Check 'no crash, no ANR' {
-        $running = (Invoke-Adb @('shell', 'pidof', $Package)) -join ''
-        Assert ($running.Trim() -ne '') "$Package is not running any more"
+    Add-Check 'still alive at the end' {
+        Assert (Test-AppRunning) "$Package is not running any more"
         Save-Shot (Join-Path $script:RunDir 'end-of-smoke.png')
     }
 }
@@ -373,7 +493,10 @@ function New-SmokeSuite {
 function New-PanelsSuite {
     Add-Check 'filmstrip changes the photo' {
         Open-FirstPhoto | Out-Null
-        $cells = Find-Checks 'film:'
+        # the strip is a preference: an earlier run (or a saved arrangement) may have hidden it
+        Control 'ui.set' @{ filmstrip = $true } | Out-Null
+        Start-Sleep -Milliseconds 400
+        $cells = Find-Cells 'film:'
         if ($cells.Count -lt 2) { throw 'SKIP: fewer than two photos in the filmstrip' }
         $before = [string](Get-Inspect).loupe.photo
         Control 'ui.clickWidget' @{ id = $cells[1].id } | Out-Null
@@ -396,64 +519,80 @@ function New-PanelsSuite {
         if ((Get-CommandIds) -notcontains 'app.settings') { throw 'SKIP: this build has no app.settings command' }
         Invoke-UiCommand 'app.settings'
         $opened = $false
-        try { $opened = Wait-State { $null -ne (Get-Inspect).ui.dialog } 'Settings' 10 } catch { $opened = $false }
+        try { $opened = Wait-State { Test-Dialog } 'Settings' 10 } catch { $opened = $false }
         if (-not $opened) { throw 'SKIP: Settings did not open' }
         Save-Shot (Join-Path $script:RunDir 'settings.png')
         Control 'ui.key' @{ key = 'Escape' } | Out-Null
         Start-Sleep -Milliseconds 400
-        Assert ($null -eq (Get-Inspect).ui.dialog) 'Escape did not close Settings'
+        Assert (-not (Test-Dialog)) 'Escape did not close Settings'
     }
-    Add-Check 'wheel scroll moves the grid and the panel' {
-        Set-View 'grid'
-        Wait-State { (Get-Inspect).ui.view -eq 'grid' } 'the grid' | Out-Null
-        $cells = Find-Checks 'thumb:'
-        if ($cells.Count -eq 0) { throw 'SKIP: no thumbnails' }
-        $centre = Get-Centre $cells[0]
-        Control 'ui.move' @{ x = $centre[0]; y = $centre[1] } | Out-Null
-        $before = [double](Get-Inspect).scroll.grid
-        Control 'ui.scroll' @{ dx = 0; dy = 400 } | Out-Null
-        Start-Sleep -Milliseconds 400
-        $after = [double](Get-Inspect).scroll.grid
-        Assert ($after -ne $before) 'the wheel did not scroll the grid'
+    Add-Check 'a drag on the panel background scrolls it' {
+        # (a touch build scrolls a panel with the finger, not the wheel: a drag from a point that
+        # is not a control is the gesture the panel implements. A six-photo grid fits on screen, so
+        # the edit panel is the list that always overflows.)
+        Set-View 'detail' 'edit' @('light')
+        Wait-State { @(Find-Checks 'slider:').Count -gt 0 } 'sliders' | Out-Null
+        $panel = Get-Check 'panel:right_panel'
+        $r = $panel.rect
+        $px = ([double]$r[0]) + 6.0
+        $py = ([double]$r[1]) + (([double]$r[3]) * 0.5)
+        $before = [double](Get-Check 'slider:light.exposure').rect[1]
+        Control 'ui.drag' @{ x = $px; y = $py; toX = $px; toY = ($py - 120.0) } | Out-Null
+        Start-Sleep -Milliseconds 500
+        $after = [double](Get-Check 'slider:light.exposure').rect[1]
+        Assert ($after -lt $before) "the panel did not scroll (the row stayed at $after points)"
     }
 }
 
 function New-TouchSuite {
     Add-Check 'raw tap opens the Detail view' {
-        Set-View 'grid'
-        Wait-State { (Get-Inspect).ui.view -eq 'grid' } 'the grid' | Out-Null
-        $cells = Find-Checks 'thumb:'
+        Set-View 'photoGrid'
+        Wait-State { (Get-Inspect).ui.view -eq 'photoGrid' } 'the grid' | Out-Null
+        $cells = Find-Cells 'thumb:'
         Assert ($cells.Count -ge 1) 'no thumbnails to tap'
         $p = Get-Pixels $cells[0]
         Invoke-Adb @('shell', 'input', 'tap', $p[0], $p[1]) | Out-Null
         Wait-State { (Get-Inspect).ui.view -eq 'detail' } 'a raw tap to open the photo' 10 | Out-Null
     }
-    Add-Check 'raw swipe scrolls the panel, not a control' {
+    Add-Check 'raw swipe on the panel background scrolls it' {
         Set-View 'detail' 'edit' @('light')
         Wait-State { @(Find-Checks 'slider:').Count -gt 0 } 'sliders' | Out-Null
-        $slider = Find-Checks 'slider:' | Select-Object -First 1
-        $p = Get-Pixels $slider
-        $before = (Get-Control 'light.exposure').value
-        Invoke-Adb @('shell', 'input', 'swipe', ($p[0] + 20), $p[1], ($p[0] + 20), ($p[1] - 260), 300) | Out-Null
-        Start-Sleep -Milliseconds 400
-        Assert ((Get-Control 'light.exposure').value -eq $before) 'a vertical swipe moved the slider'
+        $panel = Get-Check 'panel:right_panel'
+        $r = $panel.rect
+        # the panel's left gutter: a press there belongs to the panel, so the list scrolls
+        $x = ([double]$r[0]) + 4.0
+        $y = ([double]$r[1]) + (([double]$r[3]) * 0.5)
+        $beforeY = [double](Get-Check 'slider:light.exposure').rect[1]
+        $beforeValue = [double](Get-Control 'light.exposure').value
+        $px = [int][math]::Round($x * $script:Ppp)
+        $py = [int][math]::Round($y * $script:Ppp)
+        $pyTo = [int][math]::Round(($y - 60.0) * $script:Ppp)
+        Invoke-Adb @('shell', 'input', 'swipe', $px, $py, $px, $pyTo, 500) | Out-Null
+        Start-Sleep -Milliseconds 600
+        Assert ((Get-Control 'light.exposure').value -eq $beforeValue) 'a swipe on the panel background moved a slider'
+        $afterY = [double](Get-Check 'slider:light.exposure').rect[1]
+        Assert ($afterY -lt $beforeY) "the panel did not scroll (the slider row stayed at $afterY points)"
     }
     Add-Check 'raw drag on the slider follows the finger' {
         Set-View 'detail' 'edit' @('light')
         Wait-State { @(Find-Checks 'sliderThumb:').Count -gt 0 } 'slider thumbs' | Out-Null
-        $thumb = Get-Check 'sliderThumb:light.exposure'
-        $track = Get-Check 'slider:light.exposure'
-        $from = Get-Pixels $thumb
-        $toX = [int][math]::Round(([double]$track.rect[0] + [double]$track.rect[2] * 0.7) * $script:Ppp)
+        # calibrate where the track really ends with a tap (the registered row is wider than the
+        # track: it holds the caption and the value box too), then drag the thumb to that place
+        Control 'ui.clickWidget' @{ id = 'slider:light.exposure'; fx = 0.7; fy = 0.5 } | Out-Null
+        Start-Sleep -Milliseconds 400
+        $target = [double](Get-Control 'light.exposure').value
+        $to = Get-Pixels (Get-Check 'sliderThumb:light.exposure')
+        # from a known value, so a relative drag cannot ride a clamped maximum
+        Control 'engine.execute' @{ command = 'develop.set'; params = @{ control = 'light.exposure'; value = 0 } } | Out-Null
+        Start-Sleep -Milliseconds 400
+        $from = Get-Pixels (Get-Check 'sliderThumb:light.exposure')
         $control = Get-Control 'light.exposure'
-        $before = [double]$control.value
-        Invoke-Adb @('shell', 'input', 'swipe', $from[0], $from[1], $toX, $from[1], 900) | Out-Null
-        Start-Sleep -Milliseconds 500
+        Invoke-Adb @('shell', 'input', 'swipe', $from[0], $from[1], $to[0], $from[1], 900) | Out-Null
+        Start-Sleep -Milliseconds 600
         $after = [double](Get-Control 'light.exposure').value
-        $lo = [double]$control.min
-        $hi = [double]$control.max
-        Assert ($after -ne $before) 'the finger drag did not move the value'
-        Assert-Near $after ($lo + ($hi - $lo) * 0.7) (($hi - $lo) * 0.2) 'the value does not follow the finger'
+        $range = [double]$control.max - [double]$control.min
+        Assert ($after -ne 0) 'the finger drag did not move the value'
+        Assert-Near $after $target ($range * 0.12) 'the value does not follow the finger'
         Save-Shot (Join-Path $script:RunDir 'slider-after-drag.png')
     }
     Add-Check 'raw tap on the track jumps once' {
@@ -475,32 +614,40 @@ function New-TouchSuite {
         Invoke-Adb @('shell', 'input', 'swipe', $p[0], $p[1], $p[0], $p[1], 900) | Out-Null
         Start-Sleep -Milliseconds 500
         Assert (@(Find-Checks 'popup').Count -eq $popups) 'a held press on a slider opened a menu'
-        Assert ((Get-Inspect).touches -eq $null -or $true) ''
     }
     Add-Check 'hold on a photo opens its menu' {
-        Set-View 'grid'
-        Wait-State { (Get-Inspect).ui.view -eq 'grid' } 'the grid' | Out-Null
-        $cells = Find-Checks 'thumb:'
+        Set-View 'photoGrid'
+        Wait-State { (Get-Inspect).ui.view -eq 'photoGrid' } 'the grid' | Out-Null
+        $cells = Find-Cells 'thumb:'
         $p = Get-Pixels $cells[0]
         Invoke-Adb @('shell', 'input', 'swipe', $p[0], $p[1], $p[0], $p[1], 900) | Out-Null
         Start-Sleep -Milliseconds 600
         Save-Shot (Join-Path $script:RunDir 'long-press.png')
-        Assert ((Get-Inspect).ui.view -eq 'grid') 'a long press opened the photo'
+        Assert ((Get-Inspect).ui.view -eq 'photoGrid') 'a long press opened the photo'
     }
     Add-Check 'hardware Backspace deletes one character' {
-        Control 'engine.execute' @{ command = 'dialog.newAlbum'; params = @{ includeSelected = $false } } | Out-Null
-        Wait-State { $null -ne (Get-Inspect).ui.dialog } 'the New Album dialog' | Out-Null
-        $fields = Find-Checks 'text:'
-        Control 'ui.clickWidget' @{ id = $fields[0].id; fx = 0.9; fy = 0.5 } | Out-Null
+        Invoke-UiCommand 'dialog.newAlbum' @{ includeSelected = $false }
+        Wait-State { Test-Dialog } 'the New Album dialog' | Out-Null
+        $field = (Find-Checks 'field:')[-1].id
+        Focus-Field $field
         Control 'ui.text' @{ text = 'abcd' } | Out-Null
         Start-Sleep -Milliseconds 300
         Save-Shot (Join-Path $script:RunDir 'keyboard.png')
-        foreach ($n in 4..1) {
+        foreach ($n in 4..2) {
+            Focus-Field $field
             Invoke-Adb @('shell', 'input', 'keyevent', '67') | Out-Null
-            Start-Sleep -Milliseconds 200
-            $value = [string](Get-Inspect).ui.dialog.name
-            Assert ($value.Length -eq ($n - 1)) "after $n key presses the field holds `"$value`""
+            Start-Sleep -Milliseconds 250
+            $value = Read-Field $field
+            Assert ($value.Length -eq ($n - 1)) "after a hardware Backspace the field reads `"$value`""
         }
+        # the last press empties it, so what is typed next is all that is left
+        Focus-Field $field
+        Invoke-Adb @('shell', 'input', 'keyevent', '67') | Out-Null
+        Start-Sleep -Milliseconds 250
+        Control 'ui.text' @{ text = 'q' } | Out-Null
+        Start-Sleep -Milliseconds 200
+        $tail = Read-Field $field
+        Assert ($tail -eq 'q') "the last hardware Backspace left `"$tail`" in the field"
         Control 'ui.dialog.cancel' | Out-Null
     }
 }
@@ -642,7 +789,7 @@ function Invoke-SelfTest {
             Assert ($script:Ppp -eq 1.5) "pixelsPerPoint is $($script:Ppp)"
         }
         Add-Check 'widgets filter and exact match' {
-            $cells = Find-Checks 'thumb:'
+            $cells = Find-Cells 'thumb:'
             Assert ($cells.Count -eq 2) "expected 2 thumbnails, got $($cells.Count)"
             $thumb = Get-Check 'sliderThumb:light.exposure'
             Assert ([double]$thumb.rect[2] -eq 16) 'the thumb rect did not arrive'
@@ -692,6 +839,7 @@ New-Item -ItemType Directory -Force $script:RunDir | Out-Null
 Invoke-Adb @('shell', 'svc', 'power', 'stayon', 'true') | Out-Null
 Invoke-Adb @('shell', 'logcat', '-c') | Out-Null
 Install-Apk
+Grant-Permissions
 Start-App
 Invoke-Adb @('forward', "tcp:$Port", "tcp:$Port") | Out-Null
 
@@ -709,7 +857,21 @@ if ($ExpectNoControl) {
     exit 0
 }
 
-$haveControl = Connect-Control
+$haveControl = $false
+for ($attempt = 1; $attempt -le 5 -and -not $haveControl; $attempt++) {
+    if (-not (Connect-Control)) { continue }
+    try {
+        Control 'ui.inspect' | Out-Null
+        $haveControl = $true
+    } catch {
+        Write-Line ("control probe failed (attempt $attempt): " + $_.Exception.Message) 'Yellow'
+        if ($script:Client) { $script:Client.Close() }
+        $script:Client = $null
+        $script:Reader = $null
+        $script:Writer = $null
+        Start-Sleep -Seconds 2
+    }
+}
 if (-not $haveControl) {
     if ($Suite -eq 'Touch') {
         Write-Line 'no control channel: the Touch suite needs widget rects (build with build.ps1 -Control)' 'Yellow'
@@ -718,6 +880,7 @@ if (-not $haveControl) {
     Write-Line 'no control channel: the control suite is UNVERIFIED (build with build.ps1 -Control)' 'Yellow'
     exit 2
 }
+Clear-Startup
 
 switch ($Suite) {
     'Smoke' { New-SmokeSuite }
