@@ -85,12 +85,14 @@ impl LightcraftApp {
         // second a frame). On a tablet that is the difference between a list that follows the
         // finger and one that lags.
         let now = self.tick_now();
-        let motion = ctx.input(|i| {
-            i.pointer.any_down()
-                || i.pointer.any_released()
-                || i.smooth_scroll_delta != egui::Vec2::ZERO
-                || i.pointer.velocity().length() > 1.0
-        });
+        // (a finger is motion too: a touch never presses the pointer, and this host says so itself)
+        let motion = self.touch_down
+            || ctx.input(|i| {
+                i.pointer.any_down()
+                    || i.pointer.any_released()
+                    || i.smooth_scroll_delta != egui::Vec2::ZERO
+                    || i.pointer.velocity().length() > 1.0
+            });
         let settle_id = egui::Id::new("lc-background-settled");
         let settled_until = ctx.data(|d| d.get_temp::<f64>(settle_id)).unwrap_or(0.0);
         let busy = motion || now < settled_until;

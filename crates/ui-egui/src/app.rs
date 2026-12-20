@@ -65,21 +65,28 @@ impl LightcraftApp {
     /// the control channel). A host reads it to tell its own gestures from a control: the Android
     /// host keeps a long press off the Edit panel, where holding a slider must not become a menu.
     pub fn widget_rect(&self, id: &str) -> Option<egui::Rect> {
-        self.next_widgets.iter().rev().find(|(name, _)| name == id).map(|(_, rect)| *rect)
+        // the completed pass's rects: the pass being laid out has not drawn them all yet, and a host
+        // asks before it runs (a long press must know what is under the finger)
+        self.widgets.iter().rev().find(|(name, _)| name == id).map(|(_, rect)| *rect)
     }
 
     /// Whether a control the app registered (a slider, its thumb, a checkbox…) is under `at`. A
     /// drag that begins there belongs to the control, not to a panel's scroll: a touch drag over a
     /// slider must move it, which it could not while the panel's scroll area took the drag first.
     pub fn over_control(&self, at: egui::Pos2) -> bool {
-        self.next_widgets
+        self.widgets
             .iter()
             .any(|(name, rect)| !(name.starts_with("panel:") || name.starts_with("region:")) && rect.contains(at))
     }
 
     /// Where a widget was drawn in the last completed pass (the registry the control channel reports).
     pub fn placed_rect(&self, id: &str) -> Option<egui::Rect> {
-        self.widgets.iter().rev().find(|(name, _)| name == id).map(|(_, rect)| *rect)
+        self.widget_rect(id)
+    }
+
+    /// The widget under `at` in the last completed pass (its automation name), the topmost first.
+    pub fn widget_at(&self, at: egui::Pos2) -> Option<&str> {
+        self.widgets.iter().rev().find(|(_, rect)| rect.contains(at)).map(|(name, _)| name.as_str())
     }
 
     /// The develop slider under `at`: its control's id and the rect of its row, whose middle span is
@@ -190,6 +197,8 @@ impl LightcraftApp {
             native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
+            touch_down: false,
+            double_tap: None,
             headless_host: false,
             notices: vec![],
             updates_rt: Default::default(),

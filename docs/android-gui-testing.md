@@ -1,4 +1,4 @@
-# Testing the Android GUI
+﻿# Testing the Android GUI
 
 Every APK we hand over is preceded by the same short, scripted run (on a build of the same code,
 with the automation channel compiled in), and the APK itself gets the raw-input and hand checks
@@ -230,7 +230,14 @@ an activation.
 | Hold 0.8 s on a slider | same, on the thumb | **no menu**; the slider keeps the finger |
 | Drag a slider | `input swipe thumbX thumbY x2 y 900` | value follows, panel does not scroll |
 | Drag empty panel background | vertical swipe > 10 pt | panel scrolls, no slider changes |
+| Double tap a curve point | `input tap x y; sleep 0.25; input tap x y` | the point is deleted, no context menu |
 | Two-finger tap | not possible with `input` | cover in layer A (`android_host_probe`) + by hand |
+
+The framework's press machine counts two clicks only 0.3 s apart (a mouse's speed), which a finger
+never reaches. The host therefore recognises a double tap itself - two quick taps (< 0.45 s down
+each) within 1.0 s and 30 pt of each other, neither of them a drag, a hold or a two-finger gesture
+- and hands it to the panel under the second tap (`LightcraftApp::double_tap`; the tone curve's
+point delete takes it).
 
 `input swipe` interpolates, so a 900 ms swipe is a good stand-in for a slow finger; `input
 draganddrop` and `input motionevent` are available as well but no more faithful.
@@ -381,6 +388,12 @@ runs on it. Measured on that setup:
   touches, so the panel still scrolls and a photo's long press still opens its menu. The withheld finger
   also asks for a 16 ms repaint (the host's touch count never sees it), so the thumb follows at display
   rate: measured ~50 fps and value 2.1 for a 70 % drag. `-Suite Touch` 7/7, `-Suite Smoke` 10 pass + 1 skip.
+- **Fixed and verified: a finger's double tap deletes a curve point.** The framework's press machine
+  counts two clicks only 0.3 s apart, so the delete never fired from a finger. The host now
+  recognises the double tap from the raw touches and hands it to the panel under the second tap
+  (`LightcraftApp::double_tap`). On the tablet (`HA2KZ3QK`) with raw `input tap`: one tap left the
+  point at 0.701/0.843 alone, two taps 0.15 s and 0.5 s apart deleted it, no popup opened, and a
+  single tap on empty graph still adds a point only through a drag.
 - **Fixed and verified: the soft keyboard covered a dialog's field.** Android does not resize the window
   for the IME (the app stayed 1280×800 points), so the Create Album field sat at y≈350 while the
   keyboard began at y≈290. The host now asks Android for the IME inset

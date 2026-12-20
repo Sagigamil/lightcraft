@@ -293,6 +293,10 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // context menu. A measuring run senses nothing.
     let out = live.then(|| host::target(ui, ("curve", &ch), r, host::Target::new(crate::i18n::tr("Tone Curve")).drag()));
     let resp = out.as_ref().map_or_else(|| ui.response(), |out| out.response.clone());
+    // A finger's double tap comes from the host, which sees the raw taps: the framework counts a
+    // mouse's clicks only 0.3 s apart, so a finger's second tap never reaches it. A mouse's own
+    // double click still deletes a point.
+    let tap = live.then(|| app.double_tap.take()).flatten();
     let double_clicked = out.as_ref().is_some_and(host::HostOutput::double_clicked);
     // the release of a drag (the framework's response reports no drag_stopped on that pass)
     let drag_ended = resp.drag_stopped() || out.as_ref().is_some_and(host::HostOutput::drag_ended);
@@ -391,7 +395,13 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         );
     }
     let mut new_pts = None;
-    if double_clicked
+    // A double tap on a point deletes it (the curve's ends stay: they are the curve's own).
+    let tapped = tap.and_then(nearest).filter(|(i, dist)| *dist < 12.0 && *i != 0 && *i + 1 != pts.len());
+    if let Some((i, _)) = tapped {
+        let mut v = pts.clone();
+        v.remove(i);
+        new_pts = Some(v);
+    } else if double_clicked
         && let Some(q) = resp.interact_pointer_pos()
         && let Some((i, dist)) = nearest(q)
         && dist < 10.0
