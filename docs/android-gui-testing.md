@@ -373,14 +373,14 @@ runs on it. Measured on that setup:
 - **Layer C**: five of seven raw checks pass — a finger tap opens a photo, a swipe on the panel
   background scrolls it and leaves the sliders alone, a tap on the track jumps once, a held press
   on a slider is not a menu, and the hardware Backspace deletes exactly one character per press.
-- **The slider drag still fails, which is the reported bug reproduced**: any finger drag on a
-  develop slider leaves the value at **+5 (max)** — 30 points, left, right, even straight up — while a
-  tap at the same place sets the right value and a control-channel drag (`ui.dragWidget`) moves it
-  correctly. Measured on the device: during an `input swipe` the app sees the *press* at the right place
-  (`origin` inside the slider's row) but never a *move* (`interact_pos` stays at the origin), so the
-  framework's own gesture decides the value and it lands at the end of the track. The thumb rect also
-  lags the row after a scroll, which is why the check now presses the row's own rect. Next: instrument
-  the framework's press state (`craft::ui` `value_drag`) on the device, or repeat the swipe on the tablet.
+- **Fixed: the develop slider follows a finger again.** The 2026-12-19 sync replaced LightCraft's own
+  slider row with the framework's `SliderField`, whose touch gesture took the release at the end of the
+  track (a tap stayed right, any drag jumped to +5). The host now withholds a finger's touches while it is
+  on a develop slider (`slider_at`) and sets the value from where the finger is (`touch_slider`: begin,
+  the value at each move, the released value at the end), before the panels draw; everything else keeps its
+  touches, so the panel still scrolls and a photo's long press still opens its menu. The withheld finger
+  also asks for a 16 ms repaint (the host's touch count never sees it), so the thumb follows at display
+  rate: measured ~50 fps and value 2.1 for a 70 % drag. `-Suite Touch` 7/7, `-Suite Smoke` 10 pass + 1 skip.
 - **Fixed and verified: the soft keyboard covered a dialog's field.** Android does not resize the window
   for the IME (the app stayed 1280×800 points), so the Create Album field sat at y≈350 while the
   keyboard began at y≈290. The host now asks Android for the IME inset
