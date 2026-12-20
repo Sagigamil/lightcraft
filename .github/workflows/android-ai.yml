@@ -67,6 +67,14 @@ jobs:
         with:
           key: ci-android-mobilesam
 
+      # The APK we hand over embeds the craft-fonts set, as every official release does; without
+      # this directory the engine builds without fonts and the app falls back to egui's default
+      # Latin-only face. Same commit as release.yml's craft-fonts-ref.
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+
       - name: Restore the QNN SDK cache
         id: qnn-cache
         uses: actions/cache@v4
@@ -126,6 +134,9 @@ jobs:
 
       - name: Build the MobileSAM APK
         shell: pwsh
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
         run: .\android\build.ps1 -Edition MobileSAM -Configuration Release
 
       - name: Upload the APK

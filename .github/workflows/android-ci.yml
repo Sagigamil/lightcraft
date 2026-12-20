@@ -58,8 +58,16 @@ jobs:
         with:
           key: ci-android
 
+      # The APK embeds the craft-fonts set, as every official release does (release.yml's pin).
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+
       - name: Build Rust library
         env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           CC_aarch64-linux-android: ${{ github.workspace }}/android-sdk/ndk/${{ env.ANDROID_NDK_VERSION }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang
           CXX_aarch64-linux-android: ${{ github.workspace }}/android-sdk/ndk/${{ env.ANDROID_NDK_VERSION }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++
