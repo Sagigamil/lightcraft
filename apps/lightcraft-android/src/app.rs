@@ -1769,6 +1769,14 @@ impl eframe::App for App {
             self.inner.ui.before_after = before;
         }
         self.inner.logic(ctx);
+        // A finger on a develop slider sets the value where it is, one undo step for the gesture.
+        // Before the panels draw, so the thumb is on the finger in this very frame.
+        if let Some((_, id, rect)) = self.slider_touch.clone() {
+            self.inner.touch_slider(&id, rect, self.slider_at, self.slider_phase);
+            if self.slider_phase == lightcraft_ui_egui::TouchDrag::End {
+                self.slider_touch = None;
+            }
+        }
         // an album's Add Photos from Folderג€¦: the system folder picker, the album riding along
         if let Some(album) = self.inner.ui.request_folder_import.take() {
             if self.importing.is_some() {
@@ -1799,13 +1807,14 @@ impl eframe::App for App {
         // hitch under the finger, once a second. Save when the screen is still (three seconds is
         // plenty of work to lose), and never in the middle of a touch.
         if self.touches == 0
+            && self.slider_touch.is_none()
             && self.last_save.elapsed() >= Duration::from_secs(3)
             && let Err(e) = self.save()
         {
             self.inner.toast_error(ctx, e);
             self.last_save = Instant::now();
         }
-        ctx.request_repaint_after(if self.ime_wanted == Some(true) || self.touches > 0 {
+        ctx.request_repaint_after(if self.ime_wanted == Some(true) || self.touches > 0 || self.slider_touch.is_some() {
             // The soft keyboard's edits arrive as events polled once per frame, and a finger that
             // is down wants the next frame now: a display frame rate keeps both responsive.
             Duration::from_millis(16)
@@ -1855,6 +1864,8 @@ impl eframe::App for App {
                             egui::TouchPhase::End | egui::TouchPhase::Cancel => lightcraft_ui_egui::TouchDrag::End,
                         };
                         self.slider_at = *pos;
+                        // a finger that is down wants the next frame now, as 	ouches would ask
+                        ctx.request_repaint();
                         continue;
                     }
                 }
@@ -2159,13 +2170,6 @@ impl eframe::App for App {
             });
         }
         self.inner.ui(ui);
-        // A finger on a develop slider sets the value where it is, one undo step for the gesture.
-        if let Some((_, id, rect)) = self.slider_touch.clone() {
-            self.inner.touch_slider(&id, rect, self.slider_at, self.slider_phase);
-            if self.slider_phase == lightcraft_ui_egui::TouchDrag::End {
-                self.slider_touch = None;
-            }
-        }
         if sync_ugreen {
             if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
                 match self.resume_album(id.0) {
