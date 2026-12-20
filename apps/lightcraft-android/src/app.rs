@@ -1876,8 +1876,11 @@ impl eframe::App for App {
             // press-and-hold paste menu, and the Edit panel's sliders and curve their drags: a
             // press held on one of those must never be turned into a menu)
             let on_photo = self.inner.image_rect.is_some_and(|r| r.contains(at));
-            let on_controls = self.inner.widget_rect("panel:right_panel").is_some_and(|r| r.contains(at));
-            if !on_photo && !on_controls && !self.inner.text_focus {
+            // (the panel rect is not registered in every pass: the control under the finger is
+            // the sure answer, and it covers every slider, thumb and curve)
+            let on_control = self.inner.over_control(at)
+                || self.inner.widget_rect("panel:right_panel").is_some_and(|r| r.contains(at));
+            if !on_photo && !on_control && !self.inner.text_focus {
                 menu_at = Some(at);
             }
         }
