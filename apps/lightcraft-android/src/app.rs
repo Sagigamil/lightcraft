@@ -205,6 +205,15 @@ struct App {
     cancel: Arc<AtomicBool>,
     gesture: super::gestures::ViewerGesture,
     touches: usize,
+    /// Where each finger that is down began, so a press that travels is a scroll, not a tap.
+    touch_origins: Vec<(egui::TouchId, egui::Pos2)>,
+    /// A finger has travelled since the first one went down: the touches are a drag, not a tap.
+    touches_moved: bool,
+    /// A single finger held still: when it went down, where, and whether its menu already fired.
+    long_press: Option<(f64, egui::Pos2, bool)>,
+    /// Two fingers down together: when the second went down, where the first is, and whether the
+    /// menu already fired (a two-finger tap stands for a right-click).
+    two_finger: Option<(f64, egui::Pos2, bool)>,
     original_before: Option<lightcraft_ui_egui::state::BeforeAfter>,
     /// When the touch in a focused text field started (a long press opens its edit menu).
     ime_press: Option<(f64, egui::Pos2)>,
@@ -605,6 +614,10 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 cancel: Arc::new(AtomicBool::new(false)),
                 gesture: Default::default(),
                 touches: 0,
+                touch_origins: Vec::new(),
+                touches_moved: false,
+                long_press: None,
+                two_finger: None,
                 original_before: None,
                 ime_press: None,
                 ime_menu: None,
@@ -1688,6 +1701,23 @@ fn android_ime(ctx: &egui::Context, op: &Value) {
     }
 }
 
+/// Turn a touch gesture into the right-click a context menu opens from: release the primary press
+/// far away, so what it began on is not clicked, then click the secondary button where the finger
+/// was. Both go into this frame's input, so the menu opens in the same pass.
+fn inject_context_menu(raw: &mut egui::RawInput, at: egui::Pos2) {
+    let away = at + egui::vec2(5000.0, 5000.0);
+    for (pos, button, pressed) in [
+        (away, egui::PointerButton::Primary, false),
+        (at, egui::PointerButton::Secondary, true),
+        (at, egui::PointerButton::Secondary, false),
+    ] {
+        if pressed {
+            raw.events.push(egui::Event::PointerMoved(pos));
+        }
+        raw.events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll(ctx);
@@ -1753,8 +1783,18 @@ impl eframe::App for App {
         });
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        /// How far a finger may travel and still be a tap, in points.
+        const TAP_SLOP: f32 = 12.0;
+        /// How long a still finger must be held for its menu.
+        const LONG_PRESS: f64 = 0.55;
+        let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        // A context menu opens from a right-click, which a tablet has no way to make: a finger held
+        // still, and a tap with two fingers, both stand for it (as they do on a phone). The one
+        // place a long press means something else is the loupe's photo, whose hold shows the
+        // Original; there it is left alone.
+        let mut menu_at: Option<egui::Pos2> = None;
         for event in &raw.events {
-            if let egui::Event::Touch { phase, pos, .. } = event {
+            if let egui::Event::Touch { id, phase, pos, .. } = event {
                 match phase {
                     egui::TouchPhase::Start => {
                         self.touches = self.touches.saturating_add(1);
@@ -1766,25 +1806,80 @@ impl eframe::App for App {
                             )
                             && self.inner.image_rect.is_some_and(|r| r.contains(*pos));
                         if self.touches == 1 {
-                            self.gesture.start(raw.time.unwrap_or_else(|| ctx.input(|i| i.time)), [pos.x, pos.y], viewer);
+                            self.gesture.start(now, [pos.x, pos.y], viewer);
+                            self.touch_origins.clear();
+                            self.touches_moved = false;
+                            self.long_press = Some((now, *pos, false));
+                            self.two_finger = None;
                         } else {
                             self.gesture.cancel();
+                            if self.touches == 2
+                                && let Some((_, at, _)) = self.long_press
+                            {
+                                self.two_finger = Some((now, at, false));
+                            } else {
+                                self.two_finger = None;
+                            }
+                        }
+                        self.touch_origins.push((*id, *pos));
+                    }
+                    egui::TouchPhase::Move => {
+                        self.gesture.move_to([pos.x, pos.y]);
+                        if let Some((_, start)) = self.touch_origins.iter().find(|(t, _)| t == id)
+                            && start.distance(*pos) > TAP_SLOP
+                        {
+                            self.touches_moved = true;
                         }
                     }
-                    egui::TouchPhase::Move => self.gesture.move_to([pos.x, pos.y]),
                     egui::TouchPhase::End => {
                         self.touches = self.touches.saturating_sub(1);
+                        self.touch_origins.retain(|(t, _)| t != id);
                         let direction = self.gesture.end([pos.x, pos.y], matches!(self.inner.ui.zoom, lightcraft_ui_egui::state::Zoom::Fit));
                         if direction != 0 {
                             let _ = self.inner.run(if direction > 0 { "library.next" } else { "library.previous" }, json!({}));
                         }
+                        // both fingers lifted together, quickly and still: a two-finger tap
+                        let two = self.two_finger;
+                        if self.touches == 0
+                            && !self.touches_moved
+                            && let Some((started, at, false)) = two
+                            && now - started < 0.4
+                        {
+                            self.two_finger = Some((started, at, true));
+                            menu_at = Some(at);
+                        }
+                        if self.touches == 0 {
+                            self.long_press = None;
+                        }
                     }
                     egui::TouchPhase::Cancel => {
                         self.touches = self.touches.saturating_sub(1);
+                        self.touch_origins.retain(|(t, _)| t != id);
                         self.gesture.cancel();
+                        if self.touches == 0 {
+                            self.long_press = None;
+                            self.two_finger = None;
+                        }
                     }
                 }
             }
+        }
+        if let Some((started, at, fired)) = self.long_press
+            && !fired
+            && !self.touches_moved
+            && self.touches == 1
+            && now - started >= LONG_PRESS
+        {
+            self.long_press = Some((started, at, true));
+            // (the loupe's photo keeps its long press for the Original; a text field has its own
+            // press-and-hold menu)
+            let on_photo = self.inner.image_rect.is_some_and(|r| r.contains(at));
+            if !on_photo && !self.inner.text_focus {
+                menu_at = Some(at);
+            }
+        }
+        if let Some(at) = menu_at {
+            inject_context_menu(raw, at);
         }
         self.inner.raw_input_hook(ctx, raw);
     }
