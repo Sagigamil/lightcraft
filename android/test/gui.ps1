@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Drives a running LightCraft Android build and checks its GUI.
 
@@ -143,6 +143,21 @@ function Start-App {
 
 # A fresh install opens on the welcome card, and a library that could not take its lock (the
 # emulator can't use flock from an app) leaves a notice: both cover the grid the suite taps.
+function Click-Widget([string]$id, [double]$fx = 0.5, [double]$fy = 0.5) {
+    # A dialog's field takes the keyboard when it opens, and the keyboard ends the window's
+    # viewport above it: the dialog moves in the pass the press is delivered. Wait for it to
+    # settle and press again, rather than failing the press.
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            Control 'ui.clickWidget' @{ id = $id; fx = $fx; fy = $fy } | Out-Null
+            return
+        } catch {
+            if ($try -eq 5) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
 function Clear-Startup {
     foreach ($id in @('button:welcomeSkip', 'button:noticeOk')) {
         for ($i = 0; $i -lt 4; $i++) {
@@ -276,7 +291,7 @@ function Assert([bool]$condition, [string]$message) {
 
 function Assert-Near([double]$actual, [double]$expected, [double]$tolerance, [string]$message) {
     if ([math]::Abs($actual - $expected) -gt $tolerance) {
-        throw ("$message (got " + [math]::Round($actual, 3) + ", expected " + [math]::Round($expected, 3) + " ֲ± " + $tolerance + ")")
+        throw ("$message (got " + [math]::Round($actual, 3) + ", expected " + [math]::Round($expected, 3) + " ± " + $tolerance + ")")
     }
 }
 
@@ -298,7 +313,7 @@ function Test-Dialog {
 
 # Put the caret at the end of a field: click it (focus, caret where the pointer landed), then End.
 function Focus-Field([string]$id) {
-    Control 'ui.clickWidget' @{ id = $id } | Out-Null
+    Click-Widget $id
     Start-Sleep -Milliseconds 120
     Control 'ui.key' @{ key = 'End' } | Out-Null
     Start-Sleep -Milliseconds 100
@@ -307,7 +322,7 @@ function Focus-Field([string]$id) {
 # What the field holds, read the documented way: select all, copy, and take `ui.inspect.copied`
 # (a copy with nothing selected leaves it unchanged, so this never reports an empty field).
 function Read-Field([string]$id) {
-    Control 'ui.clickWidget' @{ id = $id } | Out-Null
+    Click-Widget $id
     Start-Sleep -Milliseconds 120
     Control 'ui.key' @{ key = 'A'; ctrl = $true } | Out-Null
     Start-Sleep -Milliseconds 150

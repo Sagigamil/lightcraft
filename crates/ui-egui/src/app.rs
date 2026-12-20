@@ -1,4 +1,5 @@
 use super::clock::{AppClock, monotonic_ms};
+use serde_json::json;
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
@@ -50,6 +51,15 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     }
 }
 
+/// Which part of a finger's drag over a control this is: the start sets the value where it landed and
+/// begins the edit, a move follows it, and the end commits it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TouchDrag {
+    Start,
+    Move,
+    End,
+}
+
 impl LightcraftApp {
     /// Where the widget registered as `id` was last drawn (the pass's automation rects, kept for
     /// the control channel). A host reads it to tell its own gestures from a control: the Android
@@ -65,6 +75,42 @@ impl LightcraftApp {
         self.next_widgets
             .iter()
             .any(|(name, rect)| !(name.starts_with("panel:") || name.starts_with("region:")) && rect.contains(at))
+    }
+
+    /// The develop slider under `at`: its control's id and the rect of its row, whose middle span is
+    /// the track.
+    pub fn slider_at(&self, at: egui::Pos2) -> Option<(&str, egui::Rect)> {
+        self.widgets
+            .iter()
+            .rev()
+            .find(|(name, rect)| name.starts_with("slider:") && rect.contains(at))
+            .map(|(name, rect)| (&name["slider:".len()..], *rect))
+    }
+
+    /// A finger on a develop slider: `drag` says whether it began at `at`, is moving there now, or
+    /// ended. The value follows the finger as a click there sets it, one undo step for the gesture. The
+    /// framework's slider reads touches itself and took the release at the end of the track, so the host
+    /// withholds the finger's touches from it (see the Android host) and adds the value here instead.
+    pub fn touch_slider(&mut self, id: &str, rect: egui::Rect, at: egui::Pos2, drag: TouchDrag) {
+        let Some(spec) = lightcraft_develop::controls::find(id) else { return };
+        match drag {
+            TouchDrag::Start => {
+                let _ = self.run("develop.beginInteraction", json!({ "label": spec.label }));
+                self.ui.dragging_control = Some(id.to_string());
+            }
+            TouchDrag::Move | TouchDrag::End => {}
+        }
+        // the thumb's half width, as the track's ends are drawn
+        let half = 5.0_f32.min(rect.width() * 0.5);
+        let left = rect.left() + half;
+        let span = (rect.width() - 2.0 * half).max(1.0);
+        let fraction = f64::from(((at.x - left) / span).clamp(0.0, 1.0));
+        let value = spec.value_at_on(fraction, self.ui.settings.temp_scale);
+        let _ = self.run("develop.set", json!({ "control": id, "value": value }));
+        if drag == TouchDrag::End {
+            let _ = self.run("develop.endInteraction", json!({}));
+            self.ui.dragging_control = None;
+        }
     }
 
     /// Installs the framework runtime before this context's first pass and supplies the shell's
