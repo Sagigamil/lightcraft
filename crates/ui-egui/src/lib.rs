@@ -187,6 +187,15 @@ pub struct LightcraftApp {
     /// A text field had the keyboard at the end of the last frame. egui drops the focus as Esc
     /// arrives, before the shortcuts are read, so this is how Esc there stays the field's own.
     pub text_focus: bool,
+    /// A finger is on the glass right now (a host that knows: a touch never presses egui's pointer).
+    /// Background preparation and the pumps wait while it is, as they do for a mouse drag, so the
+    /// finger's gesture gets a frame every 16 ms instead of sharing it with a preview being prepared.
+    pub touch_down: bool,
+    /// A finger's double tap, which a host that sees the raw touches recognises: two quick taps in
+    /// about the same spot. The framework counts a mouse's clicks only 0.3 s apart, so a finger's
+    /// second tap never reaches it; the panel under the tap takes this instead (the curve's point
+    /// delete).
+    pub double_tap: Option<egui::Pos2>,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an

@@ -213,6 +213,11 @@ struct App {
     touch_origins: Vec<(egui::TouchId, egui::Pos2)>,
     /// A finger has travelled since the first one went down: the touches are a drag, not a tap.
     touches_moved: bool,
+    /// Where the finger is now: a long press needs it still (a drag is not a menu).
+    touch_at: egui::Pos2,
+    /// The last quick tap of a single finger (when, where): a second one near it is a double tap,
+    /// which the framework's press machine (0.3 s, a mouse's speed) never counts.
+    last_tap: Option<(f64, egui::Pos2)>,
     /// The last tap on a develop slider's knob (its control, when, where): a second one resets it.
     last_slider_tap: Option<(String, f64, egui::Pos2)>,
     /// The rest of a double tap on a knob, whose finger is withheld while the reset lands.
@@ -633,6 +638,8 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 touches: 0,
                 touch_origins: Vec::new(),
                 touches_moved: false,
+                touch_at: egui::Pos2::ZERO,
+                last_tap: None,
                 last_slider_tap: None,
                 slider_swallow: None,
                 slider_touch: None,
@@ -1846,6 +1853,9 @@ impl eframe::App for App {
             }
         }
         let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        // A double tap is this frame's news: one from an earlier frame was not taken by any panel
+        // drawing, and a panel opened later must not act on it.
+        self.inner.double_tap = None;
         // A context menu opens from a right-click, which a tablet has no way to make: a finger held
         // still, and a tap with two fingers, both stand for it (as they do on a phone). The one
         // place a long press means something else is the loupe's photo, whose hold shows the
@@ -1867,43 +1877,43 @@ impl eframe::App for App {
                     ctx.request_repaint();
                     continue;
                 }
-                if self.slider_touch.as_ref().is_none_or(|(finger, ..)| finger == id) {
-                    if let egui::TouchPhase::Start = phase
-                        && let Some((name, rect)) = self.inner.slider_at(*pos)
-                    {
-                        let name = name.to_string();
-                        // A second tap on the knob within half a second puts the control back to its
-                        // default, as the framework's double click does on a mouse.
-                        let knob = self.inner.placed_rect(&format!("sliderThumb:{name}")).map(|r| r.center());
-                        let on_knob = knob.is_some_and(|at| at.distance(*pos) <= 18.0);
-                        let again = on_knob
-                            && self
-                                .last_slider_tap
-                                .as_ref()
-                                .is_some_and(|(last, when, at)| last == &name && touch_time - when <= 0.5 && at.distance(*pos) <= 22.0);
-                        if again {
-                            self.inner.reset_slider(&name);
-                            self.last_slider_tap = None;
-                            self.slider_swallow = Some(*id);
-                            continue;
-                        }
-                        self.last_slider_tap = on_knob.then(|| (name.clone(), touch_time, *pos));
-                        let anchor = knob
-                            .filter(|_| on_knob)
-                            .map(|centre| (centre.x, self.inner.slider_value(&name).unwrap_or(0.0)));
-                        self.slider_touch = Some((*id, name, rect, anchor));
-                    }
-                    if self.slider_touch.as_ref().is_some_and(|(finger, ..)| finger == id) {
-                        self.slider_phase = match phase {
-                            egui::TouchPhase::Start => lightcraft_ui_egui::TouchDrag::Start,
-                            egui::TouchPhase::Move => lightcraft_ui_egui::TouchDrag::Move,
-                            egui::TouchPhase::End | egui::TouchPhase::Cancel => lightcraft_ui_egui::TouchDrag::End,
-                        };
-                        self.slider_at = *pos;
-                        // a finger that is down wants the next frame now, as `touches` would ask
-                        ctx.request_repaint();
+                // A finger that starts on a slider: a second tap on its knob within 0.8 s puts the
+                // control back to its default (the framework's double click, which a finger never
+                // reaches), otherwise the finger drags it. A new finger is looked at even while another
+                // is still tracked: at an idle frame rate both taps of a double tap often arrive in one
+                // batch, so the first tap's release had not been seen when the second one began.
+                if let egui::TouchPhase::Start = phase
+                    && let Some((name, rect)) = self.inner.slider_at(*pos)
+                {
+                    let name = name.to_string();
+                    let knob = self.inner.placed_rect(&format!("sliderThumb:{name}")).map(|r| r.center());
+                    let on_knob = knob.is_some_and(|at| at.distance(*pos) <= 30.0);
+                    let again = self
+                        .last_slider_tap
+                        .as_ref()
+                        .is_some_and(|(last, when, at)| last == &name && touch_time - when <= 1.0 && at.distance(*pos) <= 30.0);
+                    if again {
+                        self.inner.reset_slider(&name);
+                        self.last_slider_tap = None;
+                        self.slider_swallow = Some(*id);
                         continue;
                     }
+                    self.last_slider_tap = on_knob.then(|| (name.clone(), touch_time, *pos));
+                    let anchor = knob
+                        .filter(|_| on_knob)
+                        .map(|centre| (centre.x, self.inner.slider_value(&name).unwrap_or(0.0)));
+                    self.slider_touch = Some((*id, name, rect, anchor));
+                }
+                if self.slider_touch.as_ref().is_some_and(|(finger, ..)| finger == id) {
+                    self.slider_phase = match phase {
+                        egui::TouchPhase::Start => lightcraft_ui_egui::TouchDrag::Start,
+                        egui::TouchPhase::Move => lightcraft_ui_egui::TouchDrag::Move,
+                        egui::TouchPhase::End | egui::TouchPhase::Cancel => lightcraft_ui_egui::TouchDrag::End,
+                    };
+                    self.slider_at = *pos;
+                    // a finger that is down wants the next frame now, as `touches` would ask
+                    ctx.request_repaint();
+                    continue;
                 }
             }
             // A finger on a slider is the slider's: the pointer events egui-winit makes for the
@@ -1934,6 +1944,7 @@ impl eframe::App for App {
                             self.touch_origins.clear();
                             self.touches_moved = false;
                             self.long_press = Some((now, *pos, false));
+                            self.touch_at = *pos;
                             self.two_finger = None;
                         } else {
                             self.gesture.cancel();
@@ -1948,6 +1959,7 @@ impl eframe::App for App {
                         self.touch_origins.push((*id, *pos));
                     }
                     egui::TouchPhase::Move => {
+                        self.touch_at = *pos;
                         self.gesture.move_to([pos.x, pos.y]);
                         if let Some((_, start)) = self.touch_origins.iter().find(|(t, _)| t == id)
                             && start.distance(*pos) > TAP_SLOP
@@ -1972,6 +1984,26 @@ impl eframe::App for App {
                             self.two_finger = Some((started, at, true));
                             menu_at = Some(at);
                         }
+                        // A finger's double tap: a second quick tap in about the same spot within a
+                        // second. The framework counts a mouse's clicks only 0.3 s apart, so a
+                        // finger's second tap never reaches it as one; the panel under it takes it
+                        // here (the tone curve's point delete).
+                        if self.touches == 0 {
+                            let tap = !self.touches_moved
+                                && direction == 0
+                                && self.two_finger.is_none()
+                                && self.long_press.is_none_or(|(started, _, fired)| !fired && now - started < 0.45);
+                            if tap {
+                                let double = self.last_tap.is_some_and(|(when, at)| now - when <= 1.0 && at.distance(*pos) <= 30.0);
+                                self.last_tap = (!double).then_some((now, *pos));
+                                if double {
+                                    self.inner.double_tap = Some(*pos);
+                                }
+                            } else {
+                                // a drag, a hold or a two-finger tap is not half of a double tap
+                                self.last_tap = None;
+                            }
+                        }
                         if self.touches == 0 {
                             self.long_press = None;
                         }
@@ -1993,24 +2025,30 @@ impl eframe::App for App {
             && self.touches == 1
             && now - started >= LONG_PRESS
             // a finger that drifted is dragging something, not asking for a menu
-            && self.touch_origins.first().is_some_and(|(_, start)| start.distance(at) <= 6.0)
+            && self.touch_at.distance(at) <= 6.0
         {
             self.long_press = Some((started, at, true));
             // (the loupe's photo keeps its long press for the Original, a text field its
             // press-and-hold paste menu, and the Edit panel's sliders and curve their drags: a
             // press held on one of those must never be turned into a menu)
             let on_photo = self.inner.image_rect.is_some_and(|r| r.contains(at));
-            // (the panel rect is not registered in every pass: the control under the finger is
-            // the sure answer, and it covers every slider, thumb and curve)
-            let on_control = self.inner.over_control(at)
-                || self.inner.widget_rect("panel:right_panel").is_some_and(|r| r.contains(at));
-            if !on_photo && !on_control && !self.inner.text_focus {
+            // Only where a menu has something to act on: a photo in the grid or the filmstrip, or a
+            // sidebar row. The right panel's sliders and curve take the finger as a drag of their own.
+            let target = self.inner.widget_at(at);
+            let on_row = target.is_some_and(|name| {
+                name.starts_with("thumb:") || name.starts_with("film:") || name.starts_with("source:")
+            });
+            if on_row && !on_photo && !self.inner.text_focus {
                 menu_at = Some(at);
             }
         }
         if let Some(at) = menu_at {
             inject_context_menu(raw, at);
         }
+        // Tell the app a finger is on the glass: a touch never presses egui's pointer, and the app
+        // pauses its background preparation for motion — one preview prepared under the finger cost the
+        // tablet a third of a second a frame, so a slider could not follow it.
+        self.inner.touch_down = self.touches > 0 || self.slider_touch.is_some() || self.slider_swallow.is_some();
         self.inner.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
