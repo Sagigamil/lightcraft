@@ -486,6 +486,22 @@ fn publish(
                     target = rect.shrink2(egui::vec2((thumb.bounds.width() * 0.5).min(rect.width() * 0.5), 0.0));
                     ctx.data_mut(|data| data.insert_temp(id.with("span"), target.width()));
                     super::register_hit(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds, hit);
+                    // LightCraft's knob, larger than the framework's small one: a dot that is easy to
+                    // see and land on under a finger (the hit area stays the framework's).
+                    let t = crate::theme::Tokens::get(ctx);
+                    let radius = (thumb.bounds.height() * 0.35).max(6.5);
+                    let centre = thumb.bounds.center();
+                    let hot = ui.rect_contains_pointer(thumb.bounds) || ui.input(|i| i.pointer.any_down());
+                    let p = ui.painter();
+                    p.circle_filled(centre, radius, t.chrome);
+                    let ink = if !row.enabled {
+                        t.text_disabled
+                    } else if hot {
+                        t.thumb_hover
+                    } else {
+                        t.thumb
+                    };
+                    p.circle_stroke(centre, radius, egui::Stroke::new(2.0, ink));
                     hint(ui, element.id, thumb.bounds, row.enabled.then_some(reset_hint.as_str()));
                 }
                 if let Some(focus) = focus
