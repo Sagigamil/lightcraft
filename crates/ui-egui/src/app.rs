@@ -51,6 +51,13 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
 }
 
 impl LightcraftApp {
+    /// Where the widget registered as `id` was last drawn (the pass's automation rects, kept for
+    /// the control channel). A host reads it to tell its own gestures from a control: the Android
+    /// host keeps a long press off the Edit panel, where holding a slider must not become a menu.
+    pub fn widget_rect(&self, id: &str) -> Option<egui::Rect> {
+        self.next_widgets.iter().rev().find(|(name, _)| name == id).map(|(_, rect)| *rect)
+    }
+
     /// Installs the framework runtime before this context's first pass and supplies the shell's
     /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
     pub fn install_framework(&self, ctx: &egui::Context) {

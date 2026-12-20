@@ -1866,15 +1866,18 @@ impl eframe::App for App {
         }
         if let Some((started, at, fired)) = self.long_press
             && !fired
-            && !self.touches_moved
             && self.touches == 1
             && now - started >= LONG_PRESS
+            // a finger that drifted is dragging something, not asking for a menu
+            && self.touch_origins.first().is_some_and(|(_, start)| start.distance(at) <= 6.0)
         {
             self.long_press = Some((started, at, true));
-            // (the loupe's photo keeps its long press for the Original; a text field has its own
-            // press-and-hold menu)
+            // (the loupe's photo keeps its long press for the Original, a text field its
+            // press-and-hold paste menu, and the Edit panel's sliders and curve their drags: a
+            // press held on one of those must never be turned into a menu)
             let on_photo = self.inner.image_rect.is_some_and(|r| r.contains(at));
-            if !on_photo && !self.inner.text_focus {
+            let on_controls = self.inner.widget_rect("panel:right_panel").is_some_and(|r| r.contains(at));
+            if !on_photo && !on_controls && !self.inner.text_focus {
                 menu_at = Some(at);
             }
         }
