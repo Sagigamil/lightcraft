@@ -138,6 +138,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if down
                     && let Some(at) = origin.filter(|at| visible.contains(*at))
                     && !app.over_control(at)
+                    // a short drag is a tap on the panel, not a scroll: only a finger that has
+                    // really travelled moves it
+                    && ui.input(|i| i.pointer.interact_pos().is_some_and(|now| at.distance(now) > 10.0))
                 {
                     let delta = ui.input(|i| i.pointer.delta());
                     if delta != egui::Vec2::ZERO {

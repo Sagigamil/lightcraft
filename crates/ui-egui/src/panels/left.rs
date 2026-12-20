@@ -81,7 +81,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let area = ui.clip_rect();
             if touch
                 && ui.input(|i| i.pointer.any_down())
-                && (ui.rect_contains_pointer(area) || ui.input(|i| i.pointer.press_origin().is_some_and(|at| area.contains(at))))
+                // the press began on this panel…
+                && let Some(at) = ui.input(|i| i.pointer.press_origin()).filter(|at| area.contains(*at))
+                // …and the finger has really travelled: a short drag is a tap on a row
+                && ui.input(|i| i.pointer.interact_pos().is_some_and(|now| at.distance(now) > 10.0))
             {
                 let delta = ui.input(|i| i.pointer.delta());
                 if delta != egui::Vec2::ZERO {
