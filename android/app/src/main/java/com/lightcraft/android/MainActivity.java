@@ -542,6 +542,21 @@ public final class MainActivity extends NativeActivity {
                     });
                     r.put("value", true); break;
                 }
+                // How much of the window the soft keyboard covers, in pixels: Android does not
+                // resize the window for the IME, so the app gives its dialogs and fields that room.
+                case "keyboardInset": {
+                    int inset = 0;
+                    android.view.WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+                    if (insets != null) {
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            inset = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+                        } else {
+                            inset = insets.getSystemWindowInsetBottom();
+                        }
+                    }
+                    r.put("value", inset);
+                    break;
+                }
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;
                 case "destination": picker(DESTINATION); break;
                 case "exportDestination": r.put("value", prefs.getBoolean("createDocument", false) ? "Android Save As" : prefs.getString("destination", "")); break;
