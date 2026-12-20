@@ -6,7 +6,10 @@ param(
     # QNN runtime libs) instead of rebuilding it: the C++ has not changed, and the runtime libs
     # must match the QNN release the model contexts were compiled with, not whichever SDK is on
     # this machine. Rust and the APK are still built.
-    [switch]$SkipNative
+    [switch]$SkipNative,
+    # Build a test APK with the loopback control channel on (see docs/android-gui-testing.md).
+    # The deliverable is named -test and never replaces the APK we hand over.
+    [switch]$Control
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
@@ -77,6 +80,7 @@ function Build-Edition([string]$edition) {
     $env:CARGO_TARGET_DIR = $targetDir
     $cargoArgs = @('build','--locked','-p','lightcraft-android','--target',$target)
     if ($edition -eq 'sam3' -or $edition -eq 'mobilesam') { $cargoArgs += @('--features',$edition) }
+    if ($Control) { $cargoArgs += @('--features','control') }
     if ($Configuration -eq 'Release') { $cargoArgs += '--release' }
     Write-Output ("=== Building $name native library ($Configuration, $Abi) ===")
     Invoke-Native 'cargo' $cargoArgs
@@ -191,7 +195,8 @@ function Build-Edition([string]$edition) {
 
     $apk = Join-Path $PSScriptRoot "app/build/outputs/apk/$edition/$profile/app-$edition-$profile.apk"
     if (-not (Test-Path -LiteralPath $apk)) { throw "Expected APK was not produced: $apk" }
-    $deliverable = Join-Path $dist ("Lightcraft-" + $name + '.apk')
+    $suffix = if ($Control) { '-test' } else { '' }
+    $deliverable = Join-Path $dist ("Lightcraft-" + $name + $suffix + '.apk')
     Copy-Item -LiteralPath $apk -Destination $deliverable -Force
     Write-Output ("WROTE " + $deliverable + " (" + [math]::Round((Get-Item -LiteralPath $deliverable).Length / 1MB, 1) + " MB)")
 }
