@@ -95,6 +95,7 @@ pub use widgets::rating;
 pub use widgets::text_field;
 
 mod app;
+pub use app::TouchDrag;
 mod auto_settings;
 mod caches;
 mod clock;

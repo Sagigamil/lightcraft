@@ -213,6 +213,13 @@ struct App {
     touch_origins: Vec<(egui::TouchId, egui::Pos2)>,
     /// A finger has travelled since the first one went down: the touches are a drag, not a tap.
     touches_moved: bool,
+    /// A finger on a develop slider: the touch, its control and the row's rect. Its touches are
+    /// withheld from the raw input (the framework's slider reads them and jumped to the track's end)
+    /// and the value is set here instead (	ouch_slider).
+    slider_touch: Option<(egui::TouchId, String, egui::Rect)>,
+    /// Where that finger is now and what its drag is, for 	ouch_slider.
+    slider_phase: lightcraft_ui_egui::TouchDrag,
+    slider_at: egui::Pos2,
     /// A single finger held still: when it went down, where, and whether its menu already fired.
     long_press: Option<(f64, egui::Pos2, bool)>,
     /// Two fingers down together: when the second went down, where the first is, and whether the
@@ -622,6 +629,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 touches: 0,
                 touch_origins: Vec::new(),
                 touches_moved: false,
+                slider_touch: None,
+                slider_phase: lightcraft_ui_egui::TouchDrag::End,
+                slider_at: egui::Pos2::ZERO,
                 long_press: None,
                 two_finger: None,
                 original_before: None,
@@ -1826,6 +1836,32 @@ impl eframe::App for App {
         // place a long press means something else is the loupe's photo, whose hold shows the
         // Original; there it is left alone.
         let mut menu_at: Option<egui::Pos2> = None;
+        // The finger on a develop slider is the app's: the framework's slider reads touches
+        // itself and took the release at the end of the track. Withhold that finger's touches from
+        // the raw input and set the value here instead (after the panels draw, in ui).
+        let mut events = Vec::with_capacity(raw.events.len());
+        for event in raw.events.drain(..) {
+            if let egui::Event::Touch { id, phase, pos, .. } = &event {
+                if self.slider_touch.as_ref().is_none_or(|(finger, _, _)| finger == id) {
+                    if let egui::TouchPhase::Start = phase
+                        && let Some((name, rect)) = self.inner.slider_at(*pos)
+                    {
+                        self.slider_touch = Some((*id, name.to_string(), rect));
+                    }
+                    if self.slider_touch.as_ref().is_some_and(|(finger, _, _)| finger == id) {
+                        self.slider_phase = match phase {
+                            egui::TouchPhase::Start => lightcraft_ui_egui::TouchDrag::Start,
+                            egui::TouchPhase::Move => lightcraft_ui_egui::TouchDrag::Move,
+                            egui::TouchPhase::End | egui::TouchPhase::Cancel => lightcraft_ui_egui::TouchDrag::End,
+                        };
+                        self.slider_at = *pos;
+                        continue;
+                    }
+                }
+            }
+            events.push(event);
+        }
+        raw.events = events;
         for event in &raw.events {
             if let egui::Event::Touch { id, phase, pos, .. } = event {
                 match phase {
@@ -2123,6 +2159,13 @@ impl eframe::App for App {
             });
         }
         self.inner.ui(ui);
+        // A finger on a develop slider sets the value where it is, one undo step for the gesture.
+        if let Some((_, id, rect)) = self.slider_touch.clone() {
+            self.inner.touch_slider(&id, rect, self.slider_at, self.slider_phase);
+            if self.slider_phase == lightcraft_ui_egui::TouchDrag::End {
+                self.slider_touch = None;
+            }
+        }
         if sync_ugreen {
             if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
                 match self.resume_album(id.0) {
