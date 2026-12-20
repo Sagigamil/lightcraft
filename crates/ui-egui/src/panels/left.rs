@@ -76,8 +76,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             egui::scroll_area::ScrollSource::default()
         };
         egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).scroll_source(source).show_viewport(ui, |ui, viewport| {
+            // Only a drag that began on this panel scrolls it: the panel is drawn every frame, and
+            // a finger that is down anywhere else must not move it too.
+            let area = ui.clip_rect();
             if touch
                 && ui.input(|i| i.pointer.any_down())
+                && (ui.rect_contains_pointer(area) || ui.input(|i| i.pointer.press_origin().is_some_and(|at| area.contains(at))))
             {
                 let delta = ui.input(|i| i.pointer.delta());
                 if delta != egui::Vec2::ZERO {
