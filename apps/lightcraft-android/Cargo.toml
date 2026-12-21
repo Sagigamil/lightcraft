@@ -23,7 +23,7 @@ sam = ["lightcraft-engine/sam"]
 sam3 = ["sam"]
 mobilesam = ["sam"]
 # A release build for device debugging: the loopback control channel (never shipped).
-control = []
+control = ["lightcraft-ui-egui/control-hook"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 egui.workspace = true
