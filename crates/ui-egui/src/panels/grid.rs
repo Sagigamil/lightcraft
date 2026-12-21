@@ -1087,8 +1087,8 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
         lightcraft_engine::LibrarySource::Album(id) => app.session.destination_status(id),
         _ => None,
     };
-    // orange while a sync job runs, green verified, no mark otherwise (see left.rs)
-    let dot_room = if album_dot.as_ref().is_some_and(|s| s.dot != SyncDot::Grey) { 12.0 } else { 0.0 };
+    // orange while a sync job runs, green verified, dim grey when it needs a sync (see left.rs)
+    let dot_room = if album_dot.is_some() { 12.0 } else { 0.0 };
     let room = (hr.width() - 20.0 - count_w - 36.0 - dot_room).max(0.0);
     let font = t.semibold(17.0);
     let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
@@ -1104,7 +1104,7 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
     if let Some(status) = album_dot {
         let color = match status.dot {
-            SyncDot::Grey => None,
+            SyncDot::Grey => Some(Color32::from_gray(120)),
             SyncDot::Orange => Some(Color32::from_rgb(230, 145, 35)),
             SyncDot::Green => Some(Color32::from_rgb(52, 170, 85)),
         };

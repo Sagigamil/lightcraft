@@ -563,6 +563,15 @@ pub struct DestinationStatus {
     pub conflict: bool,
     pub error: Option<String>,
     pub last_sync: Option<String>,
+    /// The album's portable-state fingerprint now, and the one the destination was verified at:
+    /// a mismatch is what keeps a started album from being green.
+    pub fingerprint: u64,
+    pub verified_fingerprint: Option<u64>,
+    /// The last sync published its manifest commit (a missing one also keeps it from green).
+    pub committed: bool,
+    /// Photos whose portable state differs from their bound copy (the album needs a sync), up to
+    /// a readable number: diagnostics for "why is this album not green".
+    pub changed_photos: Vec<u64>,
 }
 
 /// A running job's verified bindings, saved beside the catalog. Android can kill the app while a
@@ -1118,6 +1127,9 @@ impl Session {
 
     fn destination_label(&self, record: &DestinationRecord) -> String {
         let label = |dot: SyncDot| match dot {
+            // (a started album that is not current has changes after its last sync: say so, or a
+            // paused album just says "Paused" and nothing shows that it wants a sync)
+            SyncDot::Grey if record.ledger.started => "Not synced - changes since the last sync",
             SyncDot::Grey => "Not synced",
             SyncDot::Green => "Synced",
             SyncDot::Orange => "Syncing",
@@ -1131,7 +1143,7 @@ impl Session {
             return label(SyncDot::Orange).into();
         }
         if record.ledger.paused {
-            return "Paused".into();
+            return if self.destination_current(record) { "Paused".into() } else { "Paused - changes since the last sync".into() };
         }
         if record.ledger.conflict {
             return "Conflict — both versions preserved".into();
@@ -1166,6 +1178,22 @@ impl Session {
             conflict: ledger.conflict,
             error: ledger.error.clone(),
             last_sync: record.last_sync.clone(),
+            fingerprint: record.fingerprint,
+            verified_fingerprint: record.verified_fingerprint,
+            committed: ledger.committed_token.is_some(),
+            changed_photos: {
+                let mut changed = Vec::new();
+                for bound in &record.photos {
+                    let same = self.catalog.photo(bound.catalog_id).is_some_and(|p| photo_fingerprint(p) == bound.fingerprint);
+                    if !same {
+                        changed.push(bound.catalog_id.0);
+                        if changed.len() >= 64 {
+                            break;
+                        }
+                    }
+                }
+                changed
+            },
         })
     }
 
