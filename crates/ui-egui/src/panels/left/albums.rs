@@ -177,7 +177,7 @@ fn flatten(
             let loop_note = crate::i18n::album_loop_note(&app.session.catalog, a.id);
             let label = if problems.is_empty() { label } else { format!("⚠ {label}") };
             let id = format!("album:{}", a.id.0);
-            // orange while a sync job runs, green when the copy is verified, no mark otherwise
+            // orange while a sync job runs, green when the copy is verified, dim grey when it needs a sync
             let mut row = SideRow::new(id.clone(), icon, label).count(n).depth(depth).mark(sync_mark(app.session.destination_dot(a.id)));
             if let Some(rules) = &a.smart {
                 // one tooltip: the rules, then what needs fixing in them
@@ -819,11 +819,12 @@ fn skipped_note(skipped: u64) -> String {
 }
 
 /// The destination sync dot beside an album name: orange while a sync job runs, green when the
-/// copy is verified, and no mark at all when the album is not synced (never started, changes
-/// waiting, paused or failed). See `crates/engine/src/destinations.rs`.
+/// copy is verified, and a dim grey when the album needs a sync (never started, changes since the
+/// last sync, paused with changes, or failed): an album with a destination never looks like one
+/// without. No mark only for an album with no destination. See `crates/engine/src/destinations.rs`.
 fn sync_mark(dot: Option<lightcraft_catalog::destination::SyncDot>) -> Option<Color32> {
     match dot? {
-        lightcraft_catalog::destination::SyncDot::Grey => None,
+        lightcraft_catalog::destination::SyncDot::Grey => Some(Color32::from_gray(120)),
         lightcraft_catalog::destination::SyncDot::Orange => Some(Color32::from_rgb(230, 145, 35)),
         lightcraft_catalog::destination::SyncDot::Green => Some(Color32::from_rgb(52, 170, 85)),
     }
