@@ -1510,6 +1510,10 @@ impl App {
                                 && let Ok(op) = serde_json::from_str::<Value>(payload)
                             {
                                 android_ime(ctx, &op);
+                                // The keyboard waits for the next frame per key: keep the
+                                // background pumps (a fifth of a second here) out of it.
+                                let until = self.inner.tick_now() + 0.45;
+                                self.inner.typing_until = until;
                             }
                         }
                         "albumDestination" => {

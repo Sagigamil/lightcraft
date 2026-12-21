@@ -196,6 +196,10 @@ pub struct LightcraftApp {
     /// second tap never reaches it; the panel under the tap takes this instead (the curve's point
     /// delete).
     pub double_tap: Option<egui::Pos2>,
+    /// The background pumps stay off until this time (the app clock, seconds). A soft keyboard
+    /// sends one event per key and the next frame must be cheap, or the text falls behind the keys
+    /// and a delete lands with the next word; the host pushes this past each edit.
+    pub typing_until: f64,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an

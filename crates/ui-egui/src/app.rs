@@ -199,6 +199,7 @@ impl LightcraftApp {
             text_focus: false,
             touch_down: false,
             double_tap: None,
+            typing_until: 0.0,
             headless_host: false,
             notices: vec![],
             updates_rt: Default::default(),

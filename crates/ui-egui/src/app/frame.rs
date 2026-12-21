@@ -85,8 +85,13 @@ impl LightcraftApp {
         // second a frame). On a tablet that is the difference between a list that follows the
         // finger and one that lags.
         let now = self.tick_now();
+        // A keystroke is motion too: the soft keyboard sends one event per key, and the frame that
+        // carries it must not wait behind a pump (a tablet's pumps run a fifth of a second), or the
+        // letters show up in bursts and a Backspace seems to do nothing.
+        let typing = now < self.typing_until;
         // (a finger is motion too: a touch never presses the pointer, and this host says so itself)
         let motion = self.touch_down
+            || typing
             || ctx.input(|i| {
                 i.pointer.any_down()
                     || i.pointer.any_released()

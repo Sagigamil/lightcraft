@@ -44,6 +44,8 @@ public final class MainActivity extends NativeActivity {
     /** The soft keyboard's target; it only claims to be a text editor while Rust says a field has
      *  focus, so Android does not reopen the keyboard on its own at launch or on resume. */
     private ImeView imeView;
+    /** Whether the last keyboard request asked for the keyboard: a restart only on a change. */
+    private volatile boolean keyboardVisible;
     private volatile CountDownLatch saveResult;
     private volatile Uri saveUri;
     private static final Set<String> EXTENSIONS = new HashSet<>(Arrays.asList(
@@ -529,12 +531,21 @@ public final class MainActivity extends NativeActivity {
                     if (imeView != null && caret >= 0) {
                         imeView.setModel(caret, q.optInt("selStart", caret), q.optInt("selEnd", caret));
                     }
+                    // Show on every frame (the view must keep the focus), and when the keyboard
+                    // goes up restart the input: a session already bound to the surface's own
+                    // connection keeps it and drops deleteSurroundingText (and composing text).
                     runOnUiThread(() -> {
                         android.view.inputmethod.InputMethodManager imm =
                             (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
                         if (imm == null || imeView == null) return;
+                        boolean changed = visible != keyboardVisible;
+                        keyboardVisible = visible;
                         if (visible) {
                             if (!imeView.hasFocus()) imeView.requestFocus();
+                            // A keyboard already bound to the surface's connection would keep it
+                            // (and drop deleteSurroundingText): restart the input so it asks this
+                            // view for a connection now that a field has the focus.
+                            if (changed) imm.restartInput(imeView);
                             imm.showSoftInput(imeView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
                         } else {
                             imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
