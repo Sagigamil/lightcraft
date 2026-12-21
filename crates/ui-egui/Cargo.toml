@@ -9,6 +9,11 @@ description = "LightCraft egui frontend (Lightroom-style UI); swappable — noth
 [lints]
 workspace = true
 
+[features]
+# A test hook the Android host's -Control builds turn on: `render.wedge` holds render workers so
+# the renderer's stall watchdog can be proven on a device. Never on in the APK we hand over.
+control-hook = []
+
 [dependencies]
 craft = { workspace = true }
 lightcraft-geom = { workspace = true }

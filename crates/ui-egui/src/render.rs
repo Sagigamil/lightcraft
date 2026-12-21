@@ -493,6 +493,14 @@ pub struct Renderer {
     pub completed: u64,
     /// Finished jobs thrown away because a newer request for their slot had replaced them.
     pub discarded: u64,
+    /// Since when jobs have been waiting with no result at all (the stall watchdog).
+    waiting_since: Option<std::time::Instant>,
+    /// The watchdog already replaced the pool for this stall (reset by the next result).
+    stall_handled: bool,
+    /// How many wedged pools the watchdog replaced (diagnostics: `ui.inspect`).
+    pub stalls: u32,
+    /// Workers each pool is started with (the watchdog starts the same count again).
+    workers: usize,
     /// Photos given a grid thumbnail since start (a render replacing a stand-in isn't counted again):
     /// unlike [`Renderer::thumb_textures`] it never goes down when old thumbnails are evicted (for
     /// benchmarks).
@@ -589,6 +597,35 @@ const RESULT_WAKE: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// While renders are pending, the longest the window sleeps without a wake. A safety net only.
 const PENDING_FALLBACK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long jobs may wait with no result at all before the pool is presumed wedged and replaced
+/// (see [`Renderer::recover_stalled_pool`]): a render takes tens of milliseconds here, a slow one
+/// a second, so nothing legitimate is dropped.
+const STALL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Control builds only: jobs that start in the next few seconds sleep, so the stall watchdog can be
+/// proven on a real host. `(started before, sleep each)`.
+#[cfg(feature = "control-hook")]
+static WEDGE: std::sync::Mutex<(Option<std::time::Instant>, f64)> = std::sync::Mutex::new((None, 0.0));
+
+/// Control builds only: hold every render worker started within `window` seconds for `seconds`
+/// (see [`WEDGE`]). A job started after the window (the watchdog's new pool) runs normally.
+#[cfg(feature = "control-hook")]
+pub fn wedge(window: f64, seconds: f64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(window.clamp(0.0, 30.0));
+    *WEDGE.lock().unwrap_or_else(|e| e.into_inner()) = (Some(until), seconds.clamp(0.0, 300.0));
+}
+
+/// Control builds only: a wedged job (see [`wedge`]).
+#[cfg(feature = "control-hook")]
+pub(crate) fn wedge_wait() {
+    let (until, seconds) = *WEDGE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(until) = until
+        && std::time::Instant::now() < until
+    {
+        std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    }
+}
 
 impl Slot {
     /// Only native photo-view renders expose original pixels. Thumbnails and stand-ins stay
@@ -691,6 +728,10 @@ impl Renderer {
             last_main_ms: 0.0,
             completed: 0,
             discarded: 0,
+            waiting_since: None,
+            stall_handled: false,
+            stalls: 0,
+            workers: threads,
             thumbs_made: 0,
             thumbs_counted: Default::default(),
             keep_pixels: false,
@@ -1146,6 +1187,8 @@ impl Renderer {
             key,
             priority,
             Box::new(move || {
+                #[cfg(feature = "control-hook")]
+                wedge_wait();
                 let look = Some((geometry_look(&job.settings), job.request.apply_crop));
                 let sampling = PhotoSampling::new(&job);
                 let run = || if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
@@ -1790,12 +1833,52 @@ impl Renderer {
         self.evict_variants();
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_when_idle(ctx);
+        // (a pool that stopped answering leaves every request waiting: see the watchdog)
+        if self.pending.is_empty() {
+            self.waiting_since = None;
+            self.stall_handled = false;
+        } else if self.waiting_since.is_none() {
+            self.waiting_since = Some(std::time::Instant::now());
+        }
+        self.recover_stalled_pool();
         if !self.pending.is_empty() {
             // (inline jobs run one per frame, and an offload isn't required to wake the window)
             let frame = cfg!(target_arch = "wasm32") || self.offload.is_some();
             ctx.request_repaint_after(if frame { std::time::Duration::from_millis(16) } else { PENDING_FALLBACK });
         }
         changed
+    }
+
+    /// A worker that never comes back (wedged in the engine, a stuck GPU job, a lost file) would
+    /// leave the loupe on its last picture for ever and every later request queued behind it: the
+    /// sliders move, the picture does not, and pressing Reset changes nothing on screen. When jobs
+    /// have waited [`STALL`] with no result at all, abandon that pool and start a fresh one; the
+    /// waiting slots are asked again by the next frame, which finds nothing pending.
+    fn recover_stalled_pool(&mut self) {
+        let Some(since) = self.waiting_since else { return };
+        // (the browser's offload has its own workers; and a source that is slow every time must not
+        // leave a trail of abandoned worker threads: a few restarts per run are enough)
+        if self.pending.is_empty() || self.stall_handled || since.elapsed() < STALL || self.offload.is_some() || self.stalls >= 5 {
+            return;
+        }
+        self.stall_handled = true;
+        self.stalls = self.stalls.saturating_add(1);
+        let waiting = self.pending.len();
+        log::warn!(
+            "renderer: {waiting} job(s) waited {:.1} s with no result; starting a new pool",
+            since.elapsed().as_secs_f64()
+        );
+        self.pool.shutdown(std::time::Duration::from_millis(50));
+        self.pool = JobPool::new(self.workers);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // the new pool's workers need the wake installed again
+            self.woken = None;
+        }
+        self.queue.clear();
+        self.pending.clear();
+        self.requests.clear();
+        self.waiting_since = Some(std::time::Instant::now());
     }
 
     /// Make the pool's workers wake `ctx` when a result is ready, so the window sleeps meanwhile.
@@ -2108,6 +2191,11 @@ impl Renderer {
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
         let finished = self.take_finished(inline_ms);
+        if !finished.is_empty() {
+            // results are coming back: the stall watchdog's clock starts again
+            self.waiting_since = Some(std::time::Instant::now());
+            self.stall_handled = false;
+        }
         self.dispatch();
         let mut changed = false;
         for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
