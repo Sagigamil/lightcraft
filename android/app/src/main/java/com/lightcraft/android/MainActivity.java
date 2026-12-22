@@ -74,6 +74,7 @@ public final class MainActivity extends NativeActivity {
         imeView.setEmitter(this::event);
         addContentView(imeView, new android.view.ViewGroup.LayoutParams(1, 1));
         imeView.requestFocus();
+        Updater.register(this);
     }
     @Override public void onPause() { event("save", ""); super.onPause(); }
     @Override public void onResume() { super.onResume(); event("resume", ""); }
@@ -568,6 +569,8 @@ public final class MainActivity extends NativeActivity {
                     r.put("value", inset);
                     break;
                 }
+                // Check the LAN build server for a newer APK and hand it to the system installer.
+                case "update": Updater.start(this); r.put("value", true); break;
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;
                 case "destination": picker(DESTINATION); break;
                 case "exportDestination": r.put("value", prefs.getBoolean("createDocument", false) ? "Android Save As" : prefs.getString("destination", "")); break;
