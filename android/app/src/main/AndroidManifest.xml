@@ -10,8 +10,10 @@
     <!-- Asking the user to exempt the app from battery optimization keeps a long sync alive after
          the screen locks (several OEM builds otherwise stop the foreground service). -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- The in-app Update button hands a downloaded APK to the system installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.hardware.vulkan.level" android:required="false" android:version="0" />
-    <application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="LightCraft" android:allowBackup="false" android:hasCode="true" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="LightCraft" android:allowBackup="false" android:hasCode="true" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.NoActionBar">
         <!-- QNN's HTP stub needs the vendor FastRPC client; since Android 12 a non-NDK public
              library is only visible to the app's linker namespace when it is declared here. -->
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />

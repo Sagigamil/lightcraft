@@ -2110,6 +2110,13 @@ impl eframe::App for App {
                 if settings_button.clicked() {
                     self.ugreen_ui.open = true;
                 }
+                // Check the LAN build server for a newer APK; the host downloads it and asks the
+                // system to install it over this build (same signing key).
+                let update_button = ui.button("Update");
+                lightcraft_ui_egui::widgets::register(ui, "button:update", update_button.rect);
+                if update_button.clicked() {
+                    let _ = self.bridge.call(json!({"op": "update"}));
+                }
                 if ui.button("Add Album from Destination").clicked() {
                     self.destination_pick = Some(DestinationPick::Add);
                     self.request(&ctx, json!({"op":"albumDestination"}));
