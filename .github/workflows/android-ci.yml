@@ -23,8 +23,18 @@ jobs:
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
+    env:
+      # The project's debug keystore (base64), so the APK installs in place over the signed build
+      # already on the tablet instead of a runner's throwaway key. Absent: Gradle's own debug key.
+      ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Use the project's signing key
+        if: env.ANDROID_DEBUG_KEYSTORE_BASE64 != ''
+        run: |
+          mkdir -p "$HOME/.android"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
 
       - name: Setup Java
         uses: actions/setup-java@v4

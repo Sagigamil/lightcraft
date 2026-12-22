@@ -59,7 +59,8 @@ fn edits_survive_restart_without_close() {
 fn threshold_compaction_runs_in_the_background() {
     let dir = temp_dir("bg-compact");
     let mut s = open(&dir, true);
-    s.library.as_mut().unwrap().journal_mut().policy = lightcraft_catalog::SnapshotPolicy { max_records: 8, max_bytes: u64::MAX };
+    s.library.as_mut().unwrap().journal_mut().policy =
+        lightcraft_catalog::SnapshotPolicy { max_records: 8, max_bytes: u64::MAX, snapshot_share: 0, ..Default::default() };
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
     let mut background = 0;
     for k in 0..60usize {
@@ -967,6 +968,26 @@ fn a_local_original_keeps_its_grid_thumbnail_on_disk() {
     assert_eq!(reads.load(Ordering::SeqCst), 1, "the reopened app shows it from the disk cache");
     let info = s.execute("library.info", &json!({})).unwrap();
     assert!(info["cache"]["disk"]["hits"].as_u64().is_some_and(|n| n >= 1), "{info}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_selection_restored_from_view_json_names_each_photo_once() {
+    // `view.json` is a plain file a user, a sync tool or another version can leave with a photo listed twice;
+    // the selection never repeats one (a count, a batch or a toast would count it twice)
+    let dir = temp_dir("view-dup-selection");
+    let mut s = open(&dir, true);
+    let ids = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [ids[1].0, ids[2].0], "active": ids[1].0})).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let path = dir.join("view.json");
+    let mut view: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    view["selection"]["ids"] = json!([ids[1].0, ids[1].0, ids[2].0, ids[1].0]);
+    std::fs::write(&path, serde_json::to_vec(&view).unwrap()).unwrap();
+    let s = open(&dir, false);
+    assert_eq!(s.selection.ids, [ids[1], ids[2]], "first mention kept, in order");
+    assert_eq!(s.selection.active, Some(ids[1]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
