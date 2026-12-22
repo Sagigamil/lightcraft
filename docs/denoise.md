@@ -162,18 +162,37 @@ ISO 6400 up.
 4. Choose the installed model under Edit ▸ Detail ▸ **Denoise Method** for the active photo,
    or choose **Set as Default** next to the model in Settings to use it for new denoise edits.
 
-The default build offers no model downloads. The separate `rawnind-model` Cargo feature enables the
-pinned RawNIND offer only when a release's model policy permits it.
+The desktop app and the CLI also offer the pinned RawNIND model as a download (their default
+`rawnind-model` feature); a build with `--no-default-features --features denoise` offers
+user-supplied models only.
 Terms must be acknowledged before installation or
 download. Downloads use the shared pure-Rust `lightcraft-fetch` client, with resume,
 progress, cancellation, size limits and SHA-256 verification.
 
-RawNIND's optional ONNX weights are **GPL-3.0**, as recorded in the pinned model catalog.
-They are downloaded separately after consent and read by our own Rust executor.
-Whether releases should offer this download remains a maintainer policy decision;
-permissively licensed or independently trained weights remain a gap. This is not a
-claim that optional downloading settles licensing questions. No GPL decoder or neural
-runtime code is included. Model metadata is in `crates/denoise-core/src/known.rs`.
+The Bayer download is the [RAWmakase ONNX conversion][rawnind-card] of Benoit Brummer's
+RawNIND UtNet2 checkpoint 4350000, distributed under **CC BY 4.0**. Its [attribution notice][rawnind-notice]
+covers the conversion and the terms are shown before download. The weights are downloaded
+separately and read by LightCraft's Rust executor.
+
+The download uses model ID `rawnind-bayer-rawmakase`. Existing `rawnind-bayer` installs
+and photo assignments still refer to the darktable export. A download keeps any configured
+default model.
+
+To restore the catalog model `rawnind-bayer` for existing edits, go to Settings ▸ AI Denoise ▸
+**Install from file…** and select either the recognized `rawdenoise-nind.dtmodel` archive or
+the exact darktable ONNX from a folder without `denoise-model.json`. The archive always uses
+the catalog identity and ignores any adjacent manifest.
+
+A local ONNX with a valid `denoise-model.json` can restore a custom model identity and its
+terms. LightCraft checks the ONNX against any SHA-256 declared in the manifest before asking
+for consent. If the manifest selects a different ID or version for a recognized ONNX, the
+dialog names both identities before you confirm. When the manifest reuses the catalog ID and
+version, its rendering parameters must match the catalog. For a recognized ONNX with an invalid
+manifest or conflicting rendering parameters under that identity, the dialog flags the ignored
+manifest and shows the catalog model and its terms.
+
+[rawnind-card]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/MODEL_CARD.md
+[rawnind-notice]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/NOTICE
 
 Installation checks the manifest, model hash and size, then runs a synthetic self-test:
 finite output of the promised shape, repeatability, the declared scale and reduced
@@ -235,6 +254,10 @@ operators. AI Defringe uses a [different, optional manifest](ai-defringe.md#the-
 
 Original RAW files stay untouched. A cleaned picture is cached under
 `<library>/denoise/<key>.lcdn`, keyed by source content, model and algorithm version.
+A photo with Detail ▸ Remove Hot Pixels on is denoised from the mosaic with its hot
+photosites replaced, as its plain picture is, so they don't come back in the cleaned
+picture (issue #5650); its key then also holds the hot pixel limit (Settings ▸ Performance),
+and switching the box or changing the limit makes the picture again.
 The compressed half-float cache has checked headers, bounded windows and checksums.
 It can be cleared or recreated; it is not a new catalog photo or a duplicate DNG.
 

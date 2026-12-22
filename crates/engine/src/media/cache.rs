@@ -72,6 +72,7 @@ impl Default for MediaCache {
             file_bytes: None,
             smart_dir: None,
             availability: Default::default(),
+            smart_availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
             denoise: DenoiseIndex::default(),
@@ -481,24 +482,21 @@ impl MediaCache {
         // The original's smart preview, when the library has one: the render worker reads it only
         // when the original and its destination copy both can't be read.
         #[cfg(not(target_arch = "wasm32"))]
-        let smart = self.smart_dir.as_ref().map(|dir| {
-            let sharded = crate::smart::sharded_file_path(dir, p);
-            let legacy = dir.join(crate::smart::file_name(p));
-            if self.availability.exists(&sharded.to_string_lossy()) == Some(true) { sharded } else { legacy }
-        });
+        let smart = self.smart_dir.as_ref().map(|dir| crate::smart::PreviewPath::new(dir, p));
         // the original is offline and has no destination copy: its smart preview, when there is
         // one. Only cached answers are used here (no file-system call on the UI thread in the
         // app); an original not known to be offline is tried first and its smart preview is the
         // render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Source::File { path }, Some(sp)) = (&p.source, &smart)
+        if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir)
             && p.fallback.is_none()
             && self.availability.is_offline(path)
-            // (a proxy cut short fails to load, like the offline original; the worker's fallback
-            // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
-            && self.availability.exists(&sp.to_string_lossy()) == Some(true)
         {
-            return SourceRef::Smart { path: sp.clone() };
+            let sp = crate::smart::PreviewPath::new(dir, p);
+            let usable = if self.smart_availability.is_background() { self.smart_availability.exists(dir, p) } else { sp.has_candidate() };
+            if usable {
+                return SourceRef::Smart { path: sp, decoded: None };
+            }
         }
         let mut r = self.origin_ref(&origin, max_edge);
         #[allow(unused_variables)]
@@ -545,11 +543,21 @@ impl MediaCache {
     /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
     /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
     pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {
-        let id = &p.develop.profile.id;
+        self.camera_profile_named(&p.develop.profile.id)
+    }
+
+    /// [`MediaCache::camera_profile_of`] for the profile setting `id`.
+    pub fn camera_profile_named(&self, id: &str) -> Option<(String, Arc<DcpProfile>)> {
         if !crate::cmd::dcp_profiles::is_dcp_id(id) {
             return None;
         }
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
+    }
+
+    /// Every imported camera profile as [`MediaCache::camera_profile_named`] gives it, by id: what an import's worker
+    /// decodes with, as the session would.
+    pub(crate) fn camera_profiles_by_id(&self) -> HashMap<String, (String, Arc<DcpProfile>)> {
+        self.camera_profiles.keys().filter_map(|id| self.camera_profile_named(id).map(|found| (id.clone(), found))).collect()
     }
 
     /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
@@ -565,11 +573,19 @@ impl MediaCache {
     /// profile this library no longer has (it renders without it), and for a creative profile made for another camera
     /// than photo `p`'s (it renders without it). A render job reads it while it takes its snapshot of the imported
     /// profiles ([`Self::with_profiles_for`]), so its key and its pixels come from the same content.
-    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u64 {
+    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u128 {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
             return self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
         }
-        self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
+        self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
+    }
+
+    /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera
+    /// profile it names and the lens chosen by hand for `p` (a raw's Remove Hot Pixels, which moves a single photosite,
+    /// is not asked). The import look of a photo may name another camera profile than its settings do.
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, profile_id: &str) -> bool {
+        let wanted = self.camera_profile_named(profile_id);
+        a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str()) && a.fits_lens(chosen_lens(p).as_deref())
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
