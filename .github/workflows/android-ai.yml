@@ -33,8 +33,20 @@ jobs:
   build-mobilesam:
     name: Build MobileSAM APK
     runs-on: windows-latest
+    env:
+      # The project's debug keystore (base64), so the APK installs in place over the signed build
+      # already on the tablet instead of a runner's throwaway key. Absent: Gradle's own debug key.
+      ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Use the project's signing key
+        if: env.ANDROID_DEBUG_KEYSTORE_BASE64 != ''
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:USERPROFILE ".android"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          [IO.File]::WriteAllBytes((Join-Path $dir "debug.keystore"), [Convert]::FromBase64String($env:ANDROID_DEBUG_KEYSTORE_BASE64))
 
       - name: Setup Java
         uses: actions/setup-java@v4
