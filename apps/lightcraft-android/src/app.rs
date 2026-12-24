@@ -1905,7 +1905,8 @@ impl eframe::App for App {
                             self.inner.multi_touch = false;
                             self.multi_touch_until = 0.0;
                         }
-                        let viewer = self.inner.ui.tool.is_empty()
+                        let viewer = !self.ugreen_ui.open
+                            && self.inner.ui.tool.is_empty()
                             && self.inner.ui.view == lightcraft_ui_egui::state::ViewMode::Detail
                             && !matches!(
                                 self.inner.ui.right,
@@ -2305,126 +2306,138 @@ impl eframe::App for App {
             let mut connect = false;
             let mut disconnect = false;
             let mut chosen: Option<String> = None;
-            egui::Window::new("UGREENlink destination").open(&mut open).collapsible(false).show(&ctx, |ui| {
-                ui.label(status);
-                if let Some(error) = error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
-                }
-                egui::Grid::new("ugreen-grid").num_columns(2).show(ui, |ui| {
-                    ui.label("UGREENlink ID or URL");
-                    ui.text_edit_singleline(&mut self.ugreen_ui.alias);
-                    ui.end_row();
-                    ui.label("UGOS username");
-                    ui.text_edit_singleline(&mut self.ugreen_ui.user);
-                    ui.end_row();
-                    ui.label("Password");
-                    ui.add(egui::TextEdit::singleline(&mut self.ugreen_ui.password).password(true));
-                    ui.end_row();
-                    ui.label("OTP (if required)");
-                    ui.add(egui::TextEdit::singleline(&mut self.ugreen_ui.otp).password(true));
-                    ui.end_row();
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Connect").clicked() {
-                        connect = true;
+            // content_rect already excludes the keyboard. Keep the title and Close
+            // control fixed while the form, sync log and all visible roots scroll.
+            let available = ctx.content_rect().size();
+            egui::Window::new("UGREENlink destination")
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .collapsible(false)
+                .default_width(430.0)
+                .default_height(580.0)
+                .max_width((available.x - 32.0).max(220.0))
+                .max_height((available.y - 80.0).max(72.0))
+                .vscroll(true)
+                .show(&ctx, |ui| {
+                    ui.label(status);
+                    if let Some(error) = error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, error);
                     }
-                    if ui.button("Disconnect").clicked() {
-                        disconnect = true;
-                    }
-                    if ui.checkbox(&mut self.ugreen_ui.auto_sync, "Sync edits automatically").changed() {
-                        let value: &[u8] = if self.ugreen_ui.auto_sync { b"on" } else { b"off" };
-                        if let Err(error) = self.store.write_atomic("ugreen-auto-sync", value) {
-                            self.inner.toast_error(&ctx, format!("Could not save the automatic sync setting: {error}"));
-                        }
-                    }
-                });
-                ui.separator();
-                ui.label("Shared destination folder (an album folder is created below it):");
-                ui.text_edit_singleline(&mut self.ugreen_ui.folder);
-                ui.label("Shared upload workers (all albums):");
-                let mut workers = self.ugreen_ui.workers as u32;
-                if ui.add(egui::Slider::new(&mut workers, 1..=16).text("workers")).changed() {
-                    self.ugreen_ui.workers = workers as usize;
-                    self.ugreen.set_workers(workers as usize);
-                    if self.ugreen.is_connected() {
-                        let _ = self.ugreen.save(&self.bridge);
-                    }
-                }
-                let mut albums_at_once = self.ugreen_ui.albums_at_once as u32;
-                if ui.add(egui::Slider::new(&mut albums_at_once, 1..=4).text("albums at once")).changed() {
-                    self.ugreen_ui.albums_at_once = albums_at_once as usize;
-                    self.ugreen.set_albums_at_once(albums_at_once as usize);
-                    if self.ugreen.is_connected() {
-                        let _ = self.ugreen.save(&self.bridge);
-                    }
-                    self.start_pending_jobs(ui.ctx());
-                }
-                if ui.button("Pause all albums").clicked() {
-                    self.pause_all_albums();
-                }
-                ui.separator();
-                // Proof that a photo was read from the NAS (a cached preview never counts).
-                let (reads, bytes) = super::ugreen::read_stats();
-                match super::ugreen::last_read() {
-                    Some(read) => {
-                        let name = read.path.rsplit('/').next().unwrap_or(&read.path);
-                        let rate = if read.seconds > 0.0 { read.bytes as f64 / read.seconds } else { 0.0 };
-                        ui.label(format!("Last photo read from the NAS: {name} · {} · {}", size_text(read.bytes as u64), speed_text(rate)));
-                    }
-                    None => {
-                        ui.label("No photo has been read from the NAS yet this session.");
-                    }
-                }
-                ui.label(format!("Photos read from the NAS this session: {reads} ({} total)", size_text(bytes)));
-                ui.separator();
-                match self.battery_exempt {
-                    Some(true) => {
-                        ui.label("Background sync: allowed (this app is exempt from battery optimization).");
-                    }
-                    Some(false) => {
-                        ui.colored_label(egui::Color32::LIGHT_RED, "Android can stop the sync after the screen locks.");
-                        if ui.button("Allow background sync").clicked() {
-                            request_exempt = true;
-                        }
-                    }
-                    None => {
-                        ui.label("Background sync: battery exemption unknown.");
-                        if ui.button("Check background sync").clicked() {
-                            request_exempt = true;
-                        }
-                    }
-                }
-                ui.collapsing("Sync log", |ui| {
-                    let text = self.sync_log_path().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
-                    if text.is_empty() {
-                        ui.label("No sync has run in this library yet.");
-                        return;
-                    }
-                    let body = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-                    if ui.button("Copy log").clicked() {
-                        ui.ctx().copy_text(body.clone());
-                    }
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(body).monospace().size(10.0)).wrap());
+                    egui::Grid::new("ugreen-grid").num_columns(2).show(ui, |ui| {
+                        ui.label("UGREENlink ID or URL");
+                        ui.text_edit_singleline(&mut self.ugreen_ui.alias);
+                        ui.end_row();
+                        ui.label("UGOS username");
+                        ui.text_edit_singleline(&mut self.ugreen_ui.user);
+                        ui.end_row();
+                        ui.label("Password");
+                        ui.add(egui::TextEdit::singleline(&mut self.ugreen_ui.password).password(true));
+                        ui.end_row();
+                        ui.label("OTP (if required)");
+                        ui.add(egui::TextEdit::singleline(&mut self.ugreen_ui.otp).password(true));
+                        ui.end_row();
                     });
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Root type:");
-                    ui.selectable_value(&mut root_kind, 3, "Shared");
-                    ui.selectable_value(&mut root_kind, 4, "Personal");
-                    if ui.button("Refresh roots").clicked() {
-                        refresh_roots = true;
-                    }
-                });
-                if !roots.is_empty() {
-                    ui.label("Visible roots:");
-                    for root in &roots {
-                        if ui.button(format!("{}  {}", root.name, root.path)).clicked() {
-                            chosen = Some(root.path.clone());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Connect").clicked() {
+                            connect = true;
+                        }
+                        if ui.button("Disconnect").clicked() {
+                            disconnect = true;
+                        }
+                        if ui.checkbox(&mut self.ugreen_ui.auto_sync, "Sync edits automatically").changed() {
+                            let value: &[u8] = if self.ugreen_ui.auto_sync { b"on" } else { b"off" };
+                            if let Err(error) = self.store.write_atomic("ugreen-auto-sync", value) {
+                                self.inner.toast_error(&ctx, format!("Could not save the automatic sync setting: {error}"));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Shared destination folder (an album folder is created below it):");
+                    ui.text_edit_singleline(&mut self.ugreen_ui.folder);
+                    ui.label("Shared upload workers (all albums):");
+                    let mut workers = self.ugreen_ui.workers as u32;
+                    if ui.add(egui::Slider::new(&mut workers, 1..=16).text("workers")).changed() {
+                        self.ugreen_ui.workers = workers as usize;
+                        self.ugreen.set_workers(workers as usize);
+                        if self.ugreen.is_connected() {
+                            let _ = self.ugreen.save(&self.bridge);
                         }
                     }
-                }
-            });
+                    let mut albums_at_once = self.ugreen_ui.albums_at_once as u32;
+                    if ui.add(egui::Slider::new(&mut albums_at_once, 1..=4).text("albums at once")).changed() {
+                        self.ugreen_ui.albums_at_once = albums_at_once as usize;
+                        self.ugreen.set_albums_at_once(albums_at_once as usize);
+                        if self.ugreen.is_connected() {
+                            let _ = self.ugreen.save(&self.bridge);
+                        }
+                        self.start_pending_jobs(ui.ctx());
+                    }
+                    if ui.button("Pause all albums").clicked() {
+                        self.pause_all_albums();
+                    }
+                    ui.separator();
+                    // Proof that a photo was read from the NAS (a cached preview never counts).
+                    let (reads, bytes) = super::ugreen::read_stats();
+                    match super::ugreen::last_read() {
+                        Some(read) => {
+                            let name = read.path.rsplit('/').next().unwrap_or(&read.path);
+                            let rate = if read.seconds > 0.0 { read.bytes as f64 / read.seconds } else { 0.0 };
+                            ui.label(format!("Last photo read from the NAS: {name} · {} · {}", size_text(read.bytes as u64), speed_text(rate)));
+                        }
+                        None => {
+                            ui.label("No photo has been read from the NAS yet this session.");
+                        }
+                    }
+                    ui.label(format!("Photos read from the NAS this session: {reads} ({} total)", size_text(bytes)));
+                    ui.separator();
+                    match self.battery_exempt {
+                        Some(true) => {
+                            ui.label("Background sync: allowed (this app is exempt from battery optimization).");
+                        }
+                        Some(false) => {
+                            ui.colored_label(egui::Color32::LIGHT_RED, "Android can stop the sync after the screen locks.");
+                            if ui.button("Allow background sync").clicked() {
+                                request_exempt = true;
+                            }
+                        }
+                        None => {
+                            ui.label("Background sync: battery exemption unknown.");
+                            if ui.button("Check background sync").clicked() {
+                                request_exempt = true;
+                            }
+                        }
+                    }
+                    ui.collapsing("Sync log", |ui| {
+                        let text = self.sync_log_path().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+                        if text.is_empty() {
+                            ui.label("No sync has run in this library yet.");
+                            return;
+                        }
+                        let body = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+                        if ui.button("Copy log").clicked() {
+                            ui.ctx().copy_text(body.clone());
+                        }
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(body).monospace().size(10.0)).wrap());
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Root type:");
+                        ui.selectable_value(&mut root_kind, 3, "Shared");
+                        ui.selectable_value(&mut root_kind, 4, "Personal");
+                        if ui.button("Refresh roots").clicked() {
+                            refresh_roots = true;
+                        }
+                    });
+                    if !roots.is_empty() {
+                        ui.label("Visible roots:");
+                        for root in &roots {
+                            if ui.button(format!("{}  {}", root.name, root.path)).clicked() {
+                                chosen = Some(root.path.clone());
+                            }
+                        }
+                    }
+                });
             self.ugreen_ui.open = open;
             if root_kind != self.ugreen.root_type() {
                 self.ugreen.set_root_type(root_kind);
