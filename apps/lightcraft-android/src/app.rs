@@ -2124,6 +2124,8 @@ impl eframe::App for App {
             // app's own window takes what is left below it (see `shell::show`).
             let inset = (ctx.content_rect().top() - ctx.viewport_rect().top()).max(0.0);
             ui.add_space(inset.max(28.0));
+            ui.spacing_mut().interact_size.y = 44.0;
+            ui.spacing_mut().button_padding.x = 10.0;
             ui.horizontal_wrapped(|ui| {
                 let album = match self.inner.session.source {
                     lightcraft_engine::LibrarySource::Album(id)
@@ -2142,46 +2144,19 @@ impl eframe::App for App {
                     }
                 }
                 ui.checkbox(&mut self.recursive, "Subfolders");
-                // The window's own top bar hides under a narrow tablet layout and its sidebar
-                // toggle is a small target: give the two side panels a plain way in and out.
-                if ui.button("Albums").clicked() && !self.inner.ui.left_panel {
-                    let _ = self.inner.run("view.leftPanel", json!({}));
+                if ui.selectable_label(self.inner.ui.left_panel, "Albums").clicked()
+                    && let Err(e) = self.inner.run("view.leftPanel", json!({}))
+                {
+                    self.inner.toast_error(&ctx, e);
                 }
-                let right_closed = self.inner.ui.right == lightcraft_ui_egui::state::RightPanel::None;
-                if ui.button("Edit Panel").clicked() && right_closed {
-                    let _ = self.inner.run("view.rightPanel", json!({}));
-                }
-                if ui.button("Sync Album").clicked() {
-                    if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
-                        self.destination_pick = Some(DestinationPick::Sync(id.0));
-                        self.request(&ctx, json!({"op":"albumDestination"}));
-                    } else {
-                        self.inner.toast_error(&ctx, "Open an album first");
-                    }
-                }
-                if ui.button("Add Album from Destination").clicked() {
-                    self.destination_pick = Some(DestinationPick::Add);
-                    self.request(&ctx, json!({"op":"albumDestination"}));
-                }
-                if ui.button("Choose Export Folder").clicked() {
-                    self.request(&ctx, json!({"op":"destination"}));
-                }
-                if ui.button("Use Source Folder").clicked() {
-                    self.request(&ctx, json!({"op":"sourceDestination"}));
-                }
-                if ui.button("Use Save As").clicked() {
-                    self.request(&ctx, json!({"op":"documentMode"}));
-                }
-                if ui.button("Share Export").clicked() {
-                    self.request(&ctx, json!({"op":"share"}));
+                let tools = self.inner.ui.right != lightcraft_ui_egui::state::RightPanel::None;
+                if ui.selectable_label(tools, "Tools").clicked()
+                    && let Err(e) = self.inner.run("view.rightPanel", json!({}))
+                {
+                    self.inner.toast_error(&ctx, e);
                 }
                 if ui.button(if self.inner.ui.fullscreen { "Restore Panels" } else { "Fullscreen" }).clicked() {
                     self.inner.ui.fullscreen = !self.inner.ui.fullscreen;
-                }
-                // Debug ▸ Frame Rate: the frame time split between the UI thread and the wait for
-                // the display, to tell a slow layout from a slow surface on this device.
-                if ui.button("FPS").clicked() {
-                    let _ = self.inner.run("view.frameRate", json!({}));
                 }
                 if self.importing.is_some() {
                     ui.spinner();
@@ -2288,6 +2263,18 @@ impl eframe::App for App {
                 });
             });
         }
+        self.inner.services.storage_menu = Some(lightcraft_ui_egui::menubar::HostMenu {
+            title: "Storage",
+            items: vec![
+                ("storage.sync", "Sync Album to Folder…", status_album.is_some()),
+                ("storage.add", "Add Album from Destination…", true),
+                ("storage.destination", "Choose Export Folder…", true),
+                ("storage.sourceDestination", "Use Source Folder for Export", true),
+                ("storage.documentMode", "Use Save As for Export", true),
+                ("storage.share", "Share Last Export…", true),
+            ],
+            selected: None,
+        });
         self.inner.services.host_menu = Some(lightcraft_ui_egui::menubar::HostMenu {
             title: "UGREEN",
             items: vec![
@@ -2299,6 +2286,21 @@ impl eframe::App for App {
             selected: None,
         });
         self.inner.ui(ui);
+        if let Some(command) = self.inner.services.storage_menu.as_mut().and_then(|menu| menu.selected.take()) {
+            match command {
+                "storage.sync" | "storage.add" => {
+                    self.destination_pick =
+                        if command == "storage.sync" { status_album.map(|id| DestinationPick::Sync(id.0)) } else { Some(DestinationPick::Add) };
+                    if self.destination_pick.is_some() {
+                        self.request(&ctx, json!({"op":"albumDestination"}));
+                    }
+                }
+                "storage.destination" | "storage.sourceDestination" | "storage.documentMode" | "storage.share" => {
+                    self.request(&ctx, json!({"op":command.trim_start_matches("storage.")}));
+                }
+                _ => {}
+            }
+        }
         let action = self.inner.services.host_menu.as_mut().and_then(|menu| menu.selected.take());
         match action {
             Some("ugreen.settings") => self.ugreen_ui.open = true,

@@ -586,11 +586,12 @@ function New-TouchSuite {
     Add-Check 'File and the final UGREEN menu open by touch' {
         Get-Inspect | Out-Null
         $last = -1
-        foreach ($title in @('File', 'Edit', 'View', 'Photo', 'Window', 'Help', 'UGREEN')) {
+        foreach ($title in @('File', 'Edit', 'View', 'Photo', 'Window', 'Help', 'Storage', 'UGREEN')) {
             $w = Get-Check "menu:$title"
             Assert ([double]$w.rect[0] -gt $last) "menu $title is out of order"
             $last = [double]$w.rect[0]
         }
+        Assert (@(Find-Checks 'button:update').Count -eq 0) 'Update belongs in Help'
         Assert (@(Find-Checks 'button:ugreen').Count -eq 0) 'UGREEN commands are still on the toolbar'
         foreach ($title in @('File', 'UGREEN')) {
             $p = Get-Pixels (Get-Check "menu:$title")

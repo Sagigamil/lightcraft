@@ -1431,7 +1431,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
     use craft::ui::menu::{MenuBar, MenuTitle};
 
     let mut bar = menu_bar(app);
-    if let Some(host) = &app.services.host_menu {
+    for host in app.services.storage_menu.iter().chain(app.services.host_menu.iter()) {
         let items = host
             .items
             .iter()
@@ -1502,11 +1502,11 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         }
     }
     if let Some((id, params)) = clicked.into_inner() {
-        if let Some(host) = &mut app.services.host_menu
-            && let Some(&(command, _, true)) = host.items.iter().find(|(command, _, _)| *command == id)
-        {
-            host.selected = Some(command);
-            return used;
+        for host in app.services.storage_menu.iter_mut().chain(app.services.host_menu.iter_mut()) {
+            if let Some(&(command, _, true)) = host.items.iter().find(|(command, _, _)| *command == id) {
+                host.selected = Some(command);
+                return used;
+            }
         }
         let r = run_item(app, &id, params);
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
