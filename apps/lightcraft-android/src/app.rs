@@ -485,9 +485,24 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     });
     let sync_writer = writer.clone();
     let b = bridge.clone();
+    let presets = bridge.clone();
+    let keywords = bridge.clone();
+    let save_keywords = bridge.clone();
     let locate_bridge = bridge.clone();
     let destination_bridge = bridge.clone();
     let services = Services {
+        pick_preset_files: Some(Box::new(move || {
+            let _ = presets.call(json!({"op":"pickPresets"}));
+            Vec::new()
+        })),
+        pick_keyword_list: Some(Box::new(move || {
+            let _ = keywords.call(json!({"op":"pickKeywords"}));
+            Vec::new()
+        })),
+        save_keyword_list: Some(Box::new(move |_| {
+            let _ = save_keywords.call(json!({"op":"keywordDestination"}));
+            None
+        })),
         pick_export_folder: Some(Box::new(move || {
             let _ = destination_bridge.call(json!({"op":"destination"}));
             None
@@ -1469,6 +1484,35 @@ impl App {
             Ok(reply) => {
                 for event in reply.get("events").and_then(Value::as_array).into_iter().flatten() {
                     match event.get("kind").and_then(Value::as_str).unwrap_or_default() {
+                        "presets" | "keywords" => {
+                            let Some(paths) = event["paths"].as_array().filter(|v| !v.is_empty()) else { continue };
+                            let result = if event["kind"] == "presets" {
+                                self.inner.run("file.importPresets", json!({"paths":paths}))
+                            } else {
+                                self.inner.run("file.importKeywords", json!({"path":paths[0]}))
+                            };
+                            // The Android bridge supplied private copies, never the selected originals.
+                            for path in paths.iter().filter_map(Value::as_str).map(std::path::Path::new) {
+                                if let Some(dir) = path.parent()
+                                    && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("import-"))
+                                {
+                                    let _ = std::fs::remove_file(path);
+                                    let _ = std::fs::remove_dir(dir);
+                                }
+                            }
+                            if let Err(e) = result {
+                                self.inner.toast_error(ctx, e);
+                            }
+                        }
+                        "keywordTarget" => {
+                            let result = self.inner.run("keyword.export", json!({})).and_then(|list| {
+                                let text = list["text"].as_str().ok_or("No keyword list returned")?;
+                                self.bridge.call(json!({"op":"writeKeywords", "uri":event["value"], "text":text}))
+                            });
+                            if let Err(e) = result {
+                                self.inner.toast_error(ctx, e);
+                            }
+                        }
                         "relink" => {
                             let result = (|| -> Result<(), String> {
                                 let id = event["id"].as_u64().ok_or("Missing photo id")?;
