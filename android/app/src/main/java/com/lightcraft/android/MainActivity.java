@@ -30,6 +30,7 @@ import javax.crypto.spec.GCMParameterSpec;
 /** Only platform services live here. All editing and UI code lives in Rust. */
 public final class MainActivity extends NativeActivity {
     private static final int OPEN = 101, DESTINATION = 102, SAVE = 103, ALBUM_DESTINATION = 104, PHOTOS = 105, LOCATE = 106;
+    private static final int PRESETS = 107, KEYWORDS = 108, SAVE_KEYWORDS = 109;
     private volatile long locateId = -1;
     private static final String KEYSTORE = "AndroidKeyStore", UGREEN_KEY = "lightcraft-ugreen";
     private final ConcurrentLinkedQueue<JSONObject> events = new ConcurrentLinkedQueue<>();
@@ -130,6 +131,65 @@ public final class MainActivity extends NativeActivity {
             } catch (org.json.JSONException e) { event("error", e.toString()); }
         });
     }
+    private void keywordDestination() {
+        runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("text/plain").putExtra(Intent.EXTRA_TITLE, "Keywords.txt");
+            try { startActivityForResult(intent, SAVE_KEYWORDS); }
+            catch (RuntimeException e) { event("error", "Cannot save keywords: " + e); }
+        });
+    }
+    private void saveKeywords(Uri uri, String text) {
+        worker.execute(() -> {
+            try {
+                try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    if (out == null) throw new IOException("No output stream");
+                    out.write(text.getBytes(StandardCharsets.UTF_8));
+                }
+                event("notice", "Keywords exported");
+            } catch (Exception e) { event("error", "Keyword export failed: " + e); }
+        });
+    }
+    // Native importers need a path with the original extension and base name.
+    // Use a private directory per document so equal names cannot collide.
+    private File stageList(Uri uri, boolean presets) throws Exception {
+        String name;
+        try (Cursor c = getContentResolver().query(uri, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            if (c == null || !c.moveToFirst()) throw new IOException("Document unavailable");
+            name = c.getString(0);
+        }
+        if (name == null || name.contains("/") || name.contains("\\") || name.indexOf('.') < 0)
+            throw new IOException("Invalid document name");
+        String ext = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+        if (!(presets ? Arrays.asList("lcpreset","xmp","lrtemplate","zip","dng","lmp","mplumpack","cube","dcp","lceffect")
+                      : Arrays.asList("txt","utf8")).contains(ext))
+            throw new IOException("Unsupported file: " + name);
+        File tmp = materialize(uri);
+        File folder = new File(getCacheDir(), "import-" + UUID.randomUUID());
+        File target = new File(folder, name);
+        if (!folder.mkdir() || !tmp.renameTo(target)) {
+            tmp.delete();
+            folder.delete();
+            throw new IOException("Could not stage " + name);
+        }
+        return target;
+    }
+    private void importLists(Intent data, boolean presets) {
+        Set<Uri> selected = new LinkedHashSet<>();
+        if (data.getData() != null) selected.add(data.getData());
+        android.content.ClipData clip = data.getClipData();
+        if (presets && clip != null) for (int i = 0; i < clip.getItemCount(); i++) selected.add(clip.getItemAt(i).getUri());
+        worker.execute(() -> {
+            JSONArray paths = new JSONArray();
+            for (Uri uri : selected) {
+                try { paths.put(stageList(uri, presets).getAbsolutePath()); }
+                catch (Exception e) { event("error", "Cannot import document: " + e); }
+            }
+            if (paths.length() == 0) return;
+            try { events.add(new JSONObject().put("kind", presets ? "presets" : "keywords").put("paths", paths)); }
+            catch (org.json.JSONException e) { event("error", e.toString()); }
+        });
+    }
     private void picker(int code) {
         runOnUiThread(() -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
@@ -149,6 +209,13 @@ public final class MainActivity extends NativeActivity {
         // A cancelled picker must not assign its album to a later request.
         long album = request == OPEN || request == PHOTOS ? openAlbum : -1;
         if (request == OPEN || request == PHOTOS) openAlbum = -1;
+        if (request == PRESETS || request == KEYWORDS || request == SAVE_KEYWORDS) {
+            if (result == RESULT_OK && data != null) {
+                if (request != SAVE_KEYWORDS) importLists(data, request == PRESETS);
+                else if (data.getData() != null) event("keywordTarget", data.getData().toString());
+            }
+            return;
+        }
         if (request == LOCATE) {
             long id = locateId;
             locateId = -1;
@@ -651,6 +718,10 @@ public final class MainActivity extends NativeActivity {
                 }
                 // Check the LAN build server for a newer APK and hand it to the system installer.
                 case "update": Updater.start(this); r.put("value", true); break;
+                case "pickPresets": photoPicker(PRESETS, true); break;
+                case "pickKeywords": photoPicker(KEYWORDS, false); break;
+                case "keywordDestination": keywordDestination(); break;
+                case "writeKeywords": saveKeywords(Uri.parse(q.getString("uri")), q.getString("text")); break;
                 case "locate": locateId = q.getLong("id"); photoPicker(LOCATE, false); break;
                 case "photos": openAlbum = q.optLong("album", -1); photoPicker(PHOTOS, true); break;
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;
