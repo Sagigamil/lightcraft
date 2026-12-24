@@ -126,6 +126,8 @@ pub struct Services {
     /// `pick_folder`, the command then leaves the album id in
     /// [`crate::state::UiState::request_folder_import`] for the host to take.
     pub host_folder_import: bool,
+    /// Ask a document provider for one replacement, bound to the original photo id.
+    pub locate_document: Option<Box<dyn FnMut(u64) -> Result<(), String>>>,
     /// The host runs album syncs as background jobs (Android) and takes
     /// [`crate::state::UiState::request_sync`]; without it, **Sync Now** runs the command synchronously.
     pub host_sync: bool,

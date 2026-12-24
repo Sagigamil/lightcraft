@@ -485,6 +485,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     });
     let sync_writer = writer.clone();
     let b = bridge.clone();
+    let locate_bridge = bridge.clone();
     let destination_bridge = bridge.clone();
     let services = Services {
         pick_export_folder: Some(Box::new(move || {
@@ -498,6 +499,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             vec![]
         })),
         // an album's Add Photos from Folder… comes back to us (`request_folder_import`): SAF picks
+        locate_document: Some(Box::new(move |id| locate_bridge.call(json!({"op":"locate", "id":id})).map(|_| ()))),
         host_folder_import: true,
         // Sync Now / Resume sync ask for `request_sync`, and we start the background job.
         host_sync: true,
@@ -1467,6 +1469,21 @@ impl App {
             Ok(reply) => {
                 for event in reply.get("events").and_then(Value::as_array).into_iter().flatten() {
                     match event.get("kind").and_then(Value::as_str).unwrap_or_default() {
+                        "relink" => {
+                            let result = (|| -> Result<(), String> {
+                                let id = event["id"].as_u64().ok_or("Missing photo id")?;
+                                let uri = event["uri"].as_str().ok_or("Missing document URI")?;
+                                super::storage::validate_uri(uri)?;
+                                let name = event["name"].as_str().ok_or("Missing document name")?;
+                                self.names.lock().map_err(|_| "Document index lock failed")?.insert(uri.into(), name.into());
+                                self.inner.run("photo.relink", json!({"id":id, "path":uri}))?;
+                                Ok(())
+                            })();
+                            match result {
+                                Ok(()) => self.inner.toast(ctx, "Original photo reconnected"),
+                                Err(e) => self.inner.toast_error(ctx, e),
+                            }
+                        }
                         "files" => {
                             // Use the album captured at pick/refresh time even if the user switched albums.
                             let album = event.get("album").and_then(Value::as_u64);

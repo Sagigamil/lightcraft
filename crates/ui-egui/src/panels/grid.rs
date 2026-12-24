@@ -21,13 +21,13 @@ use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::{Catalog, ColorLabel, DateRun, GroupBy, PhotoId, SortKey, StackId};
 use serde_json::{Value, json};
 
-use lightcraft_catalog::destination::SyncDot;
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::render::Slot;
 use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use lightcraft_catalog::destination::SyncDot;
 
 use super::detail::host;
 
@@ -1133,7 +1133,8 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
             "date" => photo.captured.as_deref().map(crate::i18n::display_time).unwrap_or_else(|| crate::i18n::tr("No date").into()),
             _ => photo.file_name.rsplit_once('.').map(|(n, _)| n.to_string()).unwrap_or(photo.file_name.clone()),
         };
-        let name_rect = p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_dim);
+        let name_rect =
+            p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_dim);
         // device / cloud badges next to the file name
         let (on_device, cloud) = storage_of(app, photo.id);
         if on_device || cloud != crate::widgets::CloudMark::None {
@@ -1971,7 +1972,7 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     // (a cached answer, checked off the UI thread)
     let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lightcraft_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
     if missing && Row::new(crate::i18n::tr("Locate Missing File…")).show(ui) {
-        let _ = app.run("photo.locate", json!({}));
+        let _ = app.run("photo.locate", json!({"id": id.0}));
     }
     let reveal = crate::menus::ui_enabled(app, "app.showInFinder");
     if Row::new(crate::i18n::tr(crate::menus::reveal_label())).enabled(reveal).show(ui) {
