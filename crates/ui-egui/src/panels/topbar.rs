@@ -52,7 +52,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // The field stops short of the filter icon and the seven icons on the right; centred,
             // it is twice the room between the window's centre and them.
             let mut sw = 640.0f32.min(2.0 * (full.right() - 310.0 - bar.center().x)).max(190.0);
-            if !app.native_menu {
+            if !app.native_menu && app.services.host_menu.is_none() {
                 // leave room for the in-window menus left of the (centred) search field
                 let menus_right = full.left() + 140.0 + crate::menubar::bar_width(ui) + 24.0;
                 sw = sw.min(2.0 * (bar.center().x - menus_right)).max(190.0);
@@ -89,7 +89,7 @@ fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
             let _ = app.run("view.back", json!({}));
         }
         icon_button(ui, "forward", Icon::Forward, vec2(30.0, 30.0), false, false, crate::i18n::tr("Forward"));
-        if !app.native_menu {
+        if !app.native_menu && app.services.host_menu.is_none() {
             // no native menu bar (web, Windows, Linux): menus in the top bar
             ui.add_space(gap.item);
             let room = search_left - ui.cursor().left() - 16.0;

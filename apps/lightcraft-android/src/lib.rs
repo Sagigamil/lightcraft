@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "android")]
 mod app;
+#[cfg(any(target_os = "android", test))]
+mod auto_sync;
 
 // Reuse the desktop's bounded, loopback-only transport for emulator tests.
 #[cfg(all(target_os = "android", any(debug_assertions, feature = "control")))]
@@ -13,8 +15,9 @@ mod destinations;
 pub mod gestures;
 #[cfg(target_os = "android")]
 mod platform;
+#[cfg(target_os = "android")]
 mod screen;
 pub mod sources;
+pub mod storage;
 #[cfg(target_os = "android")]
 mod ugreen;
-pub mod storage;

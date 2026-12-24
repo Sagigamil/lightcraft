@@ -98,7 +98,7 @@ pub(crate) fn control_override(
 }
 
 /// Relative temperature scale for rendered (non-raw) files: −100..100 ↔ Kelvin via mired shift.
-pub(super) const REL_TEMP: ControlSpec = ControlSpec {
+pub(crate) const REL_TEMP: ControlSpec = ControlSpec {
     id: "wb.tempRel",
     label: "Temp",
     section: Section::Color,
@@ -110,7 +110,7 @@ pub(super) const REL_TEMP: ControlSpec = ControlSpec {
     track: Track::Temp,
 };
 
-pub(super) const REL_TINT: ControlSpec = ControlSpec {
+pub(crate) const REL_TINT: ControlSpec = ControlSpec {
     id: "wb.tintRel",
     label: "Tint",
     section: Section::Color,
@@ -122,12 +122,43 @@ pub(super) const REL_TINT: ControlSpec = ControlSpec {
     track: Track::Tint,
 };
 
-pub(super) fn k_to_rel(k: f64) -> f64 {
+pub(crate) fn k_to_rel(k: f64) -> f64 {
     ((1e6 / 6500.0 - 1e6 / k) / 0.8).clamp(-100.0, 100.0)
 }
 
-pub(super) fn rel_to_k(r: f64) -> f64 {
+pub(crate) fn rel_to_k(r: f64) -> f64 {
     1e6 / (1e6 / 6500.0 - r * 0.8)
+}
+
+/// The spec of a slider as the Edit panel draws it: the Temp and Tint of a rendered (non-raw) photo are the panel's
+/// own relative sliders (`wb.tempRel`, `wb.tintRel`), which the engine has no control for; any other id is the
+/// engine's own spec.
+pub(crate) fn panel_spec(id: &str) -> Option<&'static ControlSpec> {
+    match id {
+        "wb.tempRel" => Some(&REL_TEMP),
+        "wb.tintRel" => Some(&REL_TINT),
+        _ => controls::find(id),
+    }
+}
+
+/// The engine control a panel slider sets, and the value on the engine's scale: the relative Temp is the engine's
+/// `wb.temp` in Kelvin (via the mired shift), and the relative Tint is its `wb.tint` (same −100..100).
+pub(crate) fn panel_engine(id: &str, value: f64) -> (&str, f64) {
+    match id {
+        "wb.tempRel" => ("wb.temp", rel_to_k(value)),
+        "wb.tintRel" => ("wb.tint", value),
+        id => (id, value),
+    }
+}
+
+/// A panel slider's value, on the slider's own scale, from the photo's settings as the panel shows them (the
+/// relative Temp is read from the engine's Kelvin the way the panel draws it).
+pub(crate) fn panel_value(d: &DevelopSettings, id: &str) -> Option<f64> {
+    match id {
+        "wb.tempRel" => Some(k_to_rel(d.wb.temp)),
+        "wb.tintRel" => Some(d.wb.tint),
+        _ => controls::get(d, id),
+    }
 }
 
 /// The rows of the profile dropdown (a framework menu under the Profile opener): Favorites, Recent, one submenu per
@@ -724,6 +755,37 @@ mod tests {
         assert!(wrapped.contains(&(Locale::De, 222.0)), "German wraps in the default panel: {wrapped:?}");
         // English keeps its single row from the default width up
         assert!(!wrapped.iter().any(|&(l, w)| l == Locale::En && w >= 222.0), "{wrapped:?}");
+    }
+
+    /// The Temp and Tint of a rendered photo are the panel's relative sliders, which the engine has no control for:
+    /// the host's touch path (a finger on a slider, `LightcraftApp::touch_slider`) sets `wb.temp` in Kelvin and
+    /// `wb.tint` for them. It found neither spec, so its finger was taken from the framework's slider and thrown
+    /// away: both sliders did nothing, while every engine control's slider worked.
+    #[test]
+    fn the_relative_temp_and_tint_sliders_set_the_engine_white_balance() {
+        for (id, engine) in [("wb.tempRel", "wb.temp"), ("wb.tintRel", "wb.tint")] {
+            let spec = panel_spec(id).unwrap_or_else(|| panic!("no spec for {id}"));
+            assert_eq!(spec.id, id);
+            let (control, value) = panel_engine(id, spec.default);
+            assert_eq!(control, engine, "{id}");
+            assert_eq!(value, controls::find(engine).unwrap().default, "{id} at its default");
+        }
+        let d = DevelopSettings::default();
+        for (id, shown) in [("wb.tempRel", 0.0), ("wb.tintRel", 0.0)] {
+            assert_eq!(panel_value(&d, id), Some(shown), "{id} as shot");
+        }
+        // Below neutral (6500 K), the relative temperature must read negative.
+        let mut warm = DevelopSettings::default();
+        warm.wb.temp = 5000.0;
+        let shown = panel_value(&warm, "wb.tempRel").unwrap();
+        assert!(shown < 0.0, "{shown}");
+        let (control, value) = panel_engine("wb.tempRel", shown);
+        assert_eq!(control, "wb.temp");
+        assert!((value - 5000.0).abs() < 0.5, "the slider reads back what it was set from: {value}");
+        // every engine control keeps its own id and value
+        let (control, value) = panel_engine("light.exposure", 0.25);
+        assert_eq!((control, value), ("light.exposure", 0.25));
+        assert_eq!(panel_value(&d, "light.exposure"), Some(0.0));
     }
 }
 

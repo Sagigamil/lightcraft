@@ -2100,10 +2100,12 @@ fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
                     be lost."
                 .to_string();
         }
-        "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
-         shares), so it is open without protection against a second program: use it in one LightCraft app or command at \
-         a time, or changes made in one of them can be lost."
-            .to_string()
+        let why = l.unlocked_reason().map(|why| format!(" (the system said: {why})")).unwrap_or_default();
+        format!(
+            "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
+             shares){why}, so it is open without protection against a second program: use it in one LightCraft app or command \
+             at a time, or changes made in one of them can be lost."
+        )
     })
 }
 

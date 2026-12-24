@@ -46,6 +46,7 @@ mod source_album_filter_tests;
 /// restored ones, plus the duplicates the library already had (not those in Recently Deleted).
 pub fn import_album_members(s: &Session, report: &crate::import::ImportReport) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let existing = report
         .duplicates
         .iter()
@@ -53,7 +54,7 @@ pub fn import_album_members(s: &Session, report: &crate::import::ImportReport) -
         .filter_map(|d| d.existing)
         .filter(|id| s.catalog.photo(PhotoId(*id)).is_some_and(|p| !p.deleted));
     for id in report.imported.iter().chain(&report.restored).copied().chain(existing) {
-        if !out.contains(&id) {
+        if seen.insert(id) {
             out.push(id);
         }
     }

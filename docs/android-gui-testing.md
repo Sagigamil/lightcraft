@@ -1,4 +1,4 @@
-﻿# Testing the Android GUI
+# Testing the Android GUI
 
 Every APK we hand over is preceded by the same short, scripted run (on a build of the same code,
 with the automation channel compiled in), and the APK itself gets the raw-input and hand checks
@@ -230,6 +230,9 @@ an activation.
 | Hold 0.8 s on a slider | same, on the thumb | **no menu**; the slider keeps the finger |
 | Drag a slider | `input swipe thumbX thumbY x2 y 900` | value follows, panel does not scroll |
 | Drag empty panel background | vertical swipe > 10 pt | panel scrolls, no slider changes |
+| Start a vertical drag on Exposure | swipe up along the slider row | panel scrolls and Exposure stays unchanged |
+| Swipe left then right across the canvas margin | two quick swipes while at Fit | next photo then original photo, still at Fit |
+| Tap File, dismiss, then tap UGREEN | raw taps on the first and last titles | both menus open, UGREEN lists sync, retry, pause and settings |
 | Double tap a curve point | `input tap x y; sleep 0.25; input tap x y` | the point is deleted, no context menu |
 | Two-finger tap | not possible with `input` | cover in layer A (`android_host_probe`) + by hand |
 

@@ -266,13 +266,14 @@ impl UgreenState {
         Ok(bytes)
     }
 
-    pub fn exists_uri(&self, uri: &str) -> bool {
-        let Some((alias, path)) = parse_uri(uri) else { return false };
-        let Some(connection) = self.connection() else { return false };
+    /// A disconnected NAS or a timeout says nothing about whether the original exists.
+    pub fn exists_uri(&self, uri: &str) -> Option<bool> {
+        let (alias, path) = parse_uri(uri)?;
+        let connection = self.connection()?;
         if !alias.is_empty() && !same_destination(alias, &connection.alias) {
-            return false;
+            return None;
         }
-        connection.client.exists(&path).unwrap_or(false)
+        connection.client.exists(&path).ok()
     }
 
     fn storage(&self, root: &str, path: &str) -> Result<Box<dyn DestinationStorage>, String> {

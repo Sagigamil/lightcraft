@@ -17,6 +17,31 @@ pub fn export_name(path: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+/// Migrate only the old, unmodified desktop defaults. Library overrides still
+/// take precedence and a subsequent explicit opt-in survives every restart.
+pub fn init_previews(ui: &mut lightcraft_ui_egui::UiState, migrated: bool) {
+    let prep = &mut ui.settings.background_prep;
+    if !migrated && *prep == lightcraft_engine::prep::PrepSettings::default() {
+        for mode in [&mut prep.library, &mut prep.culling] {
+            mode.previews = false;
+            mode.ahead = 2;
+        }
+        prep.develop.ahead = 1;
+    }
+}
+
+/// Keep the host's migration marker in the same atomic write as the preferences.
+pub fn ui_bytes(ui: &lightcraft_ui_egui::UiState) -> Result<Vec<u8>, String> {
+    #[derive(serde::Serialize)]
+    struct Saved<'a> {
+        #[serde(flatten)]
+        ui: &'a lightcraft_ui_egui::UiState,
+        #[serde(rename = "tabletPreviewDefaults")]
+        migrated: bool,
+    }
+    serde_json::to_vec(&Saved { ui, migrated: true }).map_err(|e| e.to_string())
+}
+
 /// Apply the destination returned by the Android folder picker.
 pub fn set_export_destination(app: &mut lightcraft_ui_egui::LightcraftApp, destination: &str) {
     // The shared dialog and Export with Previous read last_export. Android's
@@ -34,6 +59,25 @@ pub fn set_export_destination(app: &mut lightcraft_ui_egui::LightcraftApp, desti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tablet_previews_keep_neighbours_and_respect_later_opt_in() {
+        let mut ui = lightcraft_ui_egui::UiState::default();
+        let desktop = ui.settings.background_prep;
+        init_previews(&mut ui, false);
+        let tablet = ui.settings.background_prep;
+        assert!(!tablet.library.previews && !tablet.culling.previews);
+        assert!(tablet.develop.ahead > 0 && tablet.culling.ahead > 0 && tablet.library.ahead > 0);
+        ui.settings.background_prep = desktop;
+        let saved: serde_json::Value = serde_json::from_slice(&ui_bytes(&ui).unwrap()).unwrap();
+        let mut restored = serde_json::from_value(saved.clone()).unwrap();
+        init_previews(&mut restored, saved["tabletPreviewDefaults"] == true);
+        assert_eq!(restored.settings.background_prep, desktop);
+        ui.settings.background_prep.library.ahead = 0;
+        init_previews(&mut ui, false);
+        assert_eq!(ui.settings.background_prep.library.ahead, 0);
+        assert!(ui.settings.background_prep.library.previews);
+    }
 
     #[test]
     fn accepts_content_uri_without_interpreting_document_id_as_path() {

@@ -2,7 +2,7 @@
 //! Values, preview renders and undo still belong to the existing develop commands. No binding
 //! keeps a second value: each pass reads the current photo's real DevelopSettings.
 
-use super::sliders::{REL_TEMP, REL_TINT, k_to_rel, rel_to_k};
+use super::sliders::{REL_TEMP, REL_TINT, k_to_rel, panel_engine, panel_spec};
 use craft::behavior::EditEvent;
 use craft::theme::TypeRole;
 use craft::ui::contract::overlay::Trigger;
@@ -170,11 +170,7 @@ pub(super) fn apply_pending(app: &mut LightcraftApp, ctx: &egui::Context) {
 }
 
 fn spec(id: &str) -> Option<&'static ControlSpec> {
-    match id {
-        "wb.tempRel" => Some(&REL_TEMP),
-        "wb.tintRel" => Some(&REL_TINT),
-        _ => controls::find(id),
-    }
+    panel_spec(id)
 }
 
 /// Match the panel's effective As Shot/preset numbers, including embedded-JPEG raws.
@@ -288,11 +284,7 @@ fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &ControlSpec, value
 }
 
 fn set(app: &mut LightcraftApp, spec: &ControlSpec, value: f64) -> Result<(), String> {
-    let (id, value) = match spec.id {
-        "wb.tempRel" => ("wb.temp", rel_to_k(value)),
-        "wb.tintRel" => ("wb.tint", value),
-        id => (id, value),
-    };
+    let (id, value) = panel_engine(spec.id, value);
     app.run("develop.set", json!({"control": id, "value": value})).map(|_| ())
 }
 

@@ -1255,8 +1255,8 @@ mod slider;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
 pub(crate) use slider::{
-    Row as SliderRow, drop_value_nudge, field as slider_field, field_on as slider_field_on, queue_value_nudge, slider_on, slider_row, slider_salted,
-    slider_short, value_nudge_pending,
+    Row as SliderRow, drop_value_nudge, field as slider_field, field_on as slider_field_on, paint_slider_thumb, queue_value_nudge, slider_on,
+    slider_row, slider_salted, slider_short, value_nudge_pending,
 };
 pub use slider::{SliderOut, slider, slider_named};
 mod text_button;
@@ -1352,7 +1352,7 @@ pub(crate) const TAP_SLOP: f32 = 8.0;
 pub(crate) fn track_press(ctx: &egui::Context, raw: &egui::RawInput) {
     for event in &raw.events {
         if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } = event {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(PRESS_ORIGIN), (pos.x, pos.y)));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PRESS_ORIGIN), (pos.x, pos.y)));
         }
     }
 }
@@ -1366,7 +1366,7 @@ pub(crate) fn press_moved(ctx: &egui::Context) -> bool {
     if !released {
         return false;
     }
-    let Some((x, y)) = ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::new(PRESS_ORIGIN))) else { return false };
+    let Some((x, y)) = ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::unique(PRESS_ORIGIN))) else { return false };
     // `interact_pos`, not `latest_pos`: it still holds the release position after `PointerGone`.
     pos.is_some_and(|p| egui::pos2(x, y).distance(p) > TAP_SLOP)
 }

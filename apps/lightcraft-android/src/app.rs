@@ -191,10 +191,7 @@ struct App {
     /// Android's battery-optimization exemption: `None` until asked. Without it several OEM builds
     /// stop a foreground service soon after the screen locks.
     battery_exempt: Option<bool>,
-    /// Last catalog revision seen by the auto-sync debounce.
-    auto_rev: u64,
-    /// When the idle debounce expires; `None` means nothing to sync.
-    auto_at: Option<Instant>,
+    pending_uploads: super::auto_sync::Pending,
     destination_pick: Option<DestinationPick>,
     /// Albums found by `destination.discover`, offered in a small window.
     destination_albums: Vec<Value>,
@@ -218,22 +215,18 @@ struct App {
     /// The last quick tap of a single finger (when, where): a second one near it is a double tap,
     /// which the framework's press machine (0.3 s, a mouse's speed) never counts.
     last_tap: Option<(f64, egui::Pos2)>,
-    /// The last tap on a develop slider's knob (its control, when, where): a second one resets it.
-    last_slider_tap: Option<(String, f64, egui::Pos2)>,
-    /// The rest of a double tap on a knob, whose finger is withheld while the reset lands.
-    slider_swallow: Option<egui::TouchId>,
-    /// A finger on a develop slider: the touch, its control and the row's rect. Its touches are
-    /// withheld from the raw input (the framework's slider reads them and jumped to the track's end)
-    /// and the value is set here instead (	ouch_slider).
-    slider_touch: Option<(egui::TouchId, String, egui::Rect, Option<(f32, f64)>)>,
-    /// Where that finger is now and what its drag is, for 	ouch_slider.
-    slider_phase: lightcraft_ui_egui::TouchDrag,
-    slider_at: egui::Pos2,
+    panel_touch: lightcraft_ui_egui::PanelTouch,
     /// A single finger held still: when it went down, where, and whether its menu already fired.
     long_press: Option<(f64, egui::Pos2, bool)>,
     /// Two fingers down together: when the second went down, where the first is, and whether the
     /// menu already fired (a two-finger tap stands for a right-click).
     two_finger: Option<(f64, egui::Pos2, bool)>,
+    /// Moves the finger of the current gesture has made (diagnostics: `ui.inspect` → `hostDiag`).
+    touch_moves: usize,
+    /// Until when a two-finger gesture owns its clicks: its first finger's release becomes a click
+    /// (which would zoom the loupe or open a grid photo) that the input may deliver a frame or two
+    /// after the last finger lifted, so the flag outlives the touches by a moment.
+    multi_touch_until: f64,
     original_before: Option<lightcraft_ui_egui::state::BeforeAfter>,
     /// When the touch in a focused text field started (a long press opens its edit menu).
     ime_press: Option<(f64, egui::Pos2)>,
@@ -467,7 +460,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let u = ugreen.clone();
     session.media.availability.set_probe(Arc::new(move |uri| {
         if uri.starts_with("ugreen://") {
-            Some(u.exists_uri(uri))
+            u.exists_uri(uri)
         } else {
             // A failed bridge call is "couldn't check", never "gone": the render worker and the
             // grid must keep assuming a `content://` original is there and open it themselves.
@@ -513,13 +506,16 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let mut inner = LightcraftApp::new(session, services);
     inner.renderer = lightcraft_ui_egui::render::Renderer::with_worker_threads(2);
     let mut store = FsStore::open(&dir).map_err(|e| e.to_string())?;
+    let auto_sync = store.read("ugreen-auto-sync").map_err(|e| e.to_string())?.as_deref() != Some(b"off");
     let saved = store.read("ui.json").map_err(|e| e.to_string())?.unwrap_or_default();
+    let mut tablet_previews = false;
     if !saved.is_empty() {
         // The tablet did not go through the desktop's settings migration, so an arrangement
         // saved before the current docking generation (a Presets column of its own, wider than
         // the screen) has to be dropped here or it is never rebuilt.
         let loaded: Result<UiState, String> = match serde_json::from_slice::<Value>(&saved) {
             Ok(Value::Object(mut fields)) => {
+                tablet_previews = fields.get("tabletPreviewDefaults").and_then(Value::as_bool).unwrap_or(false);
                 lightcraft_ui_egui::docking::drop_outdated(&mut fields);
                 serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())
             }
@@ -530,10 +526,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             Ok(ui) => inner.ui = ui.sanitized(),
             Err(e) => {
                 store.write_atomic("ui.corrupt.json", &saved).map_err(|e| e.to_string())?;
-                inner.notices.push(Notice::new(
-                    SETTINGS_FILE_PROBLEM,
-                    format!("Saved layout could not be read; preserved ui.corrupt.json: {e}"),
-                ));
+                inner.notices.push(Notice::new(SETTINGS_FILE_PROBLEM, format!("Saved layout could not be read; preserved ui.corrupt.json: {e}")));
             }
         }
     } else {
@@ -542,6 +535,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     }
     // a tablet cannot hover: show the eye on every Edit section header
     inner.ui.touch_ui = true;
+    super::storage::init_previews(&mut inner.ui, tablet_previews);
     // The tablet is narrow: Presets shares the Tools column as a tab (never a second column,
     // which ran off the screen). Show that tab so presets stay one tap away.
     inner.ui.presets = true;
@@ -577,7 +571,9 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             // pointer and touch input to the dialog layers and mounts the app shell (the desktop
             // and web hosts do the same). Without it the UI draws but nothing is clickable.
             inner.try_install_framework(&cc.egui_ctx)?;
-            inner.session.media.availability.run_in_background(Arc::new(move || ctx.request_repaint()));
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+            inner.session.media.availability.run_in_background(wake.clone());
+            inner.session.media.smart_availability.run_in_background(wake);
             let mut folder = ugreen.folder();
             if folder.is_empty() {
                 // Upgrade path: older sessions stored no base, but every album already has a
@@ -593,16 +589,13 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 workers: ugreen.workers(),
                 albums_at_once: ugreen.albums_at_once(),
                 status: if ugreen.is_connected() { "Connected".into() } else { "Not connected".into() },
-                auto_sync: true,
+                auto_sync,
                 ..Default::default()
             };
             // Renders on the window's GPU instead of a second Vulkan device whose results are
             // copied back pixel by pixel (see `screen`). The engine adopts the device on its own
             // thread; `ui` installs the texture sink once it has.
-            let screen_textures = cc
-                .wgpu_render_state
-                .as_ref()
-                .map(|rs| super::screen::adopt_window_device(rs, &cc.egui_ctx));
+            let screen_textures = cc.wgpu_render_state.as_ref().map(|rs| super::screen::adopt_window_device(rs, &cc.egui_ctx));
             Ok(Box::new(App {
                 inner,
                 screen_textures,
@@ -621,8 +614,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 keyboard_inset: 0.0,
                 keyboard_inset_at: 0.0,
                 battery_exempt,
-                auto_rev: 0,
-                auto_at: None,
+                pending_uploads: Default::default(),
                 destination_pick: None,
                 destination_albums: Vec::new(),
                 destination_root: None,
@@ -640,13 +632,11 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
                 touches_moved: false,
                 touch_at: egui::Pos2::ZERO,
                 last_tap: None,
-                last_slider_tap: None,
-                slider_swallow: None,
-                slider_touch: None,
-                slider_phase: lightcraft_ui_egui::TouchDrag::End,
-                slider_at: egui::Pos2::ZERO,
+                panel_touch: Default::default(),
                 long_press: None,
                 two_finger: None,
+                multi_touch_until: 0.0,
+                touch_moves: 0,
                 original_before: None,
                 ime_press: None,
                 ime_menu: None,
@@ -660,6 +650,16 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
 }
 
 impl App {
+    /// Record one line of what this host saw of its own input, for `ui.inspect` → `hostDiag`
+    /// (only the last few stay).
+    fn diag(&mut self, line: String) {
+        const KEEP: usize = 24;
+        if self.inner.host_diag.len() >= KEEP {
+            self.inner.host_diag.remove(0);
+        }
+        self.inner.host_diag.push(line);
+    }
+
     /// Where the sync log lives (the library's folder), when the library is on disk.
     fn sync_log_path(&self) -> Option<std::path::PathBuf> {
         self.inner.session.library.as_ref().map(|library| library.dir.join("sync-log.txt"))
@@ -668,7 +668,8 @@ impl App {
     fn save(&mut self) -> Result<(), String> {
         self.inner.session.persist().map_err(|e| e.to_string())?;
         self.inner.session.save_view();
-        let bytes = serde_json::to_vec(&self.inner.ui).map_err(|e| e.to_string())?;
+        self.inner.sync_settings_at_exit();
+        let bytes = super::storage::ui_bytes(&self.inner.ui)?;
         if bytes != self.saved {
             self.store.write_atomic("ui.json", &bytes).map_err(|e| e.to_string())?;
             self.saved = bytes;
@@ -1156,6 +1157,35 @@ impl App {
             .ok();
     }
 
+    fn poll_automatic_uploads(&mut self, ctx: &egui::Context) {
+        if !self.ugreen_ui.auto_sync || self.connect_rx.is_some() || !self.ugreen.is_connected() {
+            self.pending_uploads = Default::default();
+            return;
+        }
+        if self.inner.session.interaction.is_some() || self.inner.ui.dragging_control.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let alias = self.ugreen.alias().unwrap_or_default();
+        let session = &self.inner.session;
+        let Some(id) =
+            self.pending_uploads.next(session, now, &alias, |id| self.sync_jobs.iter().any(|job| job.album == id) || self.sync_queue.contains(&id))
+        else {
+            return;
+        };
+        if self.sync_jobs.len() >= self.ugreen_ui.albums_at_once.max(1) as usize {
+            return;
+        }
+        let Some(album) = session.catalog.album(lightcraft_catalog::AlbumId(id)) else { return };
+        let name = album.name.clone();
+        // An automatic upload must always use the album's verified binding. The manual
+        // command can deliberately choose a different folder or bind another NAS.
+        if let Err(error) = self.start_sync_job(id, &name) {
+            self.pending_uploads.failed(id, now);
+            self.inner.toast_error(ctx, format!("Could not start automatic sync for {name}: {error}"));
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if self.last_poll.elapsed() < Duration::from_millis(100) {
             return;
@@ -1426,48 +1456,7 @@ impl App {
             }
         }
         self.start_pending_jobs(ctx);
-        // Automatic sync: coalesce edits/imports for a few seconds, then sync one stale album.
-        // Retryable errors (network, TLS, read/write) are retried automatically; identity,
-        // configuration, permission, auth and conflict errors are left for the user.
-        if self.ugreen_ui.auto_sync
-            && self.sync_jobs.len() < usize::try_from(self.ugreen_ui.albums_at_once).unwrap_or(1).max(1)
-            && self.connect_rx.is_none()
-            && self.ugreen.is_connected()
-            && self.inner.session.interaction.is_none()
-        {
-            let now = Instant::now();
-            let revision = self.inner.session.catalog.revision;
-            if revision != self.auto_rev {
-                self.auto_rev = revision;
-                self.auto_at = Some(now + Duration::from_secs(5));
-            }
-            if self.auto_at.is_some_and(|at| now >= at) {
-                let current = match self.inner.session.source {
-                    lightcraft_engine::LibrarySource::Album(id) => Some(id),
-                    _ => None,
-                };
-                let mut candidate = None;
-                for record in &self.inner.session.destinations.records {
-                    // Only an album that already had a sync (started) is picked up again, and only
-                    // while its content differs from the last verified copy. A newly bound album
-                    // stays unmarked until the user presses Sync on it. (The badge's orange dot
-                    // means "a job is running", not "needs a sync", so this is its own question.)
-                    let stale = self.inner.session.destination_needs_sync(record.album);
-                    let retryable = record.ledger.error.as_deref().is_none_or(lightcraft_engine::destinations::retryable_error);
-                    if stale && retryable && !record.ledger.conflict && !record.ledger.paused {
-                        candidate = Some(record.album);
-                        if Some(record.album) == current {
-                            break;
-                        }
-                    }
-                }
-                if let Some(album) = candidate {
-                    if self.sync_album_to_ugreen(album.0).is_ok() {
-                        self.auto_at = Some(now + Duration::from_secs(5));
-                    }
-                }
-            }
-        }
+        self.poll_automatic_uploads(ctx);
         // an AI model extraction failure (a background copy) is reported once
         if let Ok(mut slot) = self.model_error.lock()
             && let Some(e) = slot.take()
@@ -1479,8 +1468,7 @@ impl App {
                 for event in reply.get("events").and_then(Value::as_array).into_iter().flatten() {
                     match event.get("kind").and_then(Value::as_str).unwrap_or_default() {
                         "files" => {
-                            // the folder picked for an album's Add Photos from Folderג€¦ names it
-                            // (Java echoes the `album` of the "open" request; Refresh has none)
+                            // Use the album captured at pick/refresh time even if the user switched albums.
                             let album = event.get("album").and_then(Value::as_u64);
                             if let Some(files) = event.get("files").and_then(Value::as_array)
                                 && let Err(e) = self.import(files, album, ctx)
@@ -1488,6 +1476,7 @@ impl App {
                                 self.inner.toast_error(ctx, e);
                             }
                         }
+                        "error" => self.inner.toast_error(ctx, event.get("value").and_then(Value::as_str).unwrap_or("Android operation failed")),
                         "save" => {
                             log_sync(&self.sync_log_path(), "app paused (screen off or background)");
                             if let Err(e) = self.save() {
@@ -1529,47 +1518,54 @@ impl App {
             }
             Err(e) => self.inner.toast_error(ctx, e),
         }
-        if let Some(result) = self.importing.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        let result = match self.importing.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.importing = None;
+                self.inner.toast_error(ctx, "The import stopped unexpectedly. Refresh to retry.");
+                None
+            }
+            _ => None,
+        };
+        if let Some(result) = result {
             self.importing = None;
             match commit_prepared(&mut self.inner.session, &result.options, &result.now, result.prepared) {
                 Ok(report) => {
-                    // URI remains the identity; provider display names are catalog metadata.
-                    let names = self.names.lock().map(|g| g.clone()).unwrap_or_default();
-                    let ops: Vec<_> = self
-                        .inner
-                        .session
-                        .catalog
-                        .photos()
-                        .filter_map(|p| {
-                            let lightcraft_catalog::Source::File { path } = &p.source else { return None };
-                            let name = names.get(path)?;
-                            (name != &p.file_name).then(|| lightcraft_catalog::Op::Relink {
-                                id: p.id,
-                                file_name: name.clone(),
-                                source: p.source.clone(),
-                                format: None,
-                                kind: None,
+                    // Only new records can need a provider display name. A single journal entry
+                    // avoids one catalog invalidation per photo and a full-library scan on Refresh.
+                    if let Ok(names) = self.names.lock() {
+                        let ops: Vec<_> = report
+                            .imported
+                            .iter()
+                            .chain(&report.restored)
+                            .filter_map(|id| {
+                                let p = self.inner.session.catalog.photo(lightcraft_catalog::PhotoId(*id))?;
+                                let lightcraft_catalog::Source::File { path } = &p.source else { return None };
+                                let name = names.get(path)?;
+                                (name != &p.file_name).then(|| lightcraft_catalog::Op::Relink {
+                                    id: p.id,
+                                    file_name: name.clone(),
+                                    source: p.source.clone(),
+                                    format: None,
+                                    kind: None,
+                                })
                             })
-                        })
-                        .collect();
-                    for op in ops {
-                        if let Err(e) = self.inner.session.commit("Document name", op) {
+                            .collect();
+                        if !ops.is_empty()
+                            && let Err(e) = self.inner.session.commit("Document names", lightcraft_catalog::Op::Batch { ops })
+                        {
                             self.inner.toast_error(ctx, e.to_string());
                         }
                     }
-                    // into the album too: the new photos and those the library already had
-                    let mut in_album = None;
+                    let summary = format!("{} new, {} restored, {} failed", report.imported.len(), report.restored.len(), report.failed.len());
                     if let Some(album) = result.album {
-                        match lightcraft_engine::cmd::library::import_batch_done(&mut self.inner.session, report.clone(), Some(album), None) {
-                            Ok(_) => in_album = Some(lightcraft_engine::cmd::library::import_album_members(&self.inner.session, &report).len()),
-                            Err(e) => self.inner.toast_error(ctx, e.to_string()),
+                        match super::sources::add_to_album(&mut self.inner.session, album, &report) {
+                            Ok(added) => self.inner.toast(ctx, format!("{added} added to album ({summary})")),
+                            Err(e) => self.inner.toast_error(ctx, format!("Could not add photos to the album: {e} ({summary})")),
                         }
+                    } else {
+                        self.inner.toast(ctx, format!("Folder scanned: {summary}"));
                     }
-                    let text = match in_album {
-                        Some(n) => format!("Imported {} photos; {} failed; {n} in the album", report.imported.len(), report.failed.len()),
-                        None => format!("Imported {} photos; {} failed", report.imported.len(), report.failed.len()),
-                    };
-                    self.inner.toast(ctx, text);
                     for (_, error) in report.failed {
                         self.inner.notices.push(Notice::new(NOT_IMPORTED, error));
                     }
@@ -1745,23 +1741,16 @@ fn keyboard_inset(app: &mut App, ctx: &egui::Context) -> f32 {
         return app.keyboard_inset;
     }
     app.keyboard_inset_at = now;
-    let pixels = app
-        .bridge
-        .call(json!({"op": "keyboardInset"}))
-        .ok()
-        .and_then(|reply| reply.get("value").and_then(Value::as_f64))
-        .unwrap_or(0.0);
+    let pixels = app.bridge.call(json!({"op": "keyboardInset"})).ok().and_then(|reply| reply.get("value").and_then(Value::as_f64)).unwrap_or(0.0);
     app.keyboard_inset = (pixels as f32) / ctx.pixels_per_point().max(0.5);
     app.keyboard_inset
 }
 
 fn inject_context_menu(raw: &mut egui::RawInput, at: egui::Pos2) {
     let away = at + egui::vec2(5000.0, 5000.0);
-    for (pos, button, pressed) in [
-        (away, egui::PointerButton::Primary, false),
-        (at, egui::PointerButton::Secondary, true),
-        (at, egui::PointerButton::Secondary, false),
-    ] {
+    for (pos, button, pressed) in
+        [(away, egui::PointerButton::Primary, false), (at, egui::PointerButton::Secondary, true), (at, egui::PointerButton::Secondary, false)]
+    {
         if pressed {
             raw.events.push(egui::Event::PointerMoved(pos));
         }
@@ -1786,16 +1775,9 @@ impl eframe::App for App {
             self.inner.ui.before_after = before;
         }
         self.inner.logic(ctx);
-        // A finger on a develop slider sets the value where it is, one undo step for the gesture.
-        // Before the panels draw, so the thumb is on the finger in this very frame.
-        if let Some((_, id, rect, anchor)) = self.slider_touch.clone() {
-            self.inner.touch_slider(&id, rect, self.slider_at, self.slider_phase, anchor);
-            if self.slider_phase == lightcraft_ui_egui::TouchDrag::End {
-                self.slider_touch = None;
-            }
-        }
         // an album's Add Photos from Folderג€¦: the system folder picker, the album riding along
-        if let Some(album) = self.inner.ui.request_folder_import.take() {
+        if let Some(request) = self.inner.ui.request_folder_import.take() {
+            let album = request.album;
             if self.importing.is_some() {
                 self.inner.toast_error(ctx, "An import is already in progress. Cancel it or wait before adding photos.");
             } else {
@@ -1824,14 +1806,14 @@ impl eframe::App for App {
         // hitch under the finger, once a second. Save when the screen is still (three seconds is
         // plenty of work to lose), and never in the middle of a touch.
         if self.touches == 0
-            && self.slider_touch.is_none()
+            && !self.panel_touch.active()
             && self.last_save.elapsed() >= Duration::from_secs(3)
             && let Err(e) = self.save()
         {
             self.inner.toast_error(ctx, e);
             self.last_save = Instant::now();
         }
-        ctx.request_repaint_after(if self.ime_wanted == Some(true) || self.touches > 0 || self.slider_touch.is_some() {
+        ctx.request_repaint_after(if self.ime_wanted == Some(true) || self.touches > 0 || self.panel_touch.active() {
             // The soft keyboard's edits arrive as events polled once per frame, and a finger that
             // is down wants the next frame now: a display frame rate keeps both responsive.
             Duration::from_millis(16)
@@ -1857,96 +1839,67 @@ impl eframe::App for App {
             }
         }
         let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        // A control request's fingers (`ui.touch`, the emulator's two-finger tap) join this frame's
+        // events ahead of the host's own, so the bookkeeping below counts them as it counts a hand.
+        if !self.inner.synthetic_touches.is_empty() {
+            let scripted: Vec<egui::Event> = self.inner.synthetic_touches.drain(..).collect();
+            raw.events.splice(..0, scripted);
+        }
         // A double tap is this frame's news: one from an earlier frame was not taken by any panel
         // drawing, and a panel opened later must not act on it.
         self.inner.double_tap = None;
+        // A two-finger gesture owns its clicks from the second finger's landing until a moment
+        // after its last release: the first finger's release arrives as a click, and the input
+        // may deliver it a frame or two later (a deferred batch), when no touch is left to say so.
+        // A new gesture's first finger starts clean, and an idle frame past the deadline clears it
+        // (so a scripted click, or the host's own, is a click again).
+        if self.touches == 0 && now >= self.multi_touch_until {
+            self.inner.multi_touch = false;
+        }
         // A context menu opens from a right-click, which a tablet has no way to make: a finger held
         // still, and a tap with two fingers, both stand for it (as they do on a phone). The one
         // place a long press means something else is the loupe's photo, whose hold shows the
         // Original; there it is left alone.
         let mut menu_at: Option<egui::Pos2> = None;
-        // The finger on a develop slider is the app's: the framework's slider reads touches
-        // itself and took the release at the end of the track. Withhold that finger's touches from
-        // the raw input and set the value here instead (after the panels draw, in ui).
-        let mut events = Vec::with_capacity(raw.events.len());
-        let touch_time = raw.time.unwrap_or(0.0);
-        for event in raw.events.drain(..) {
-            if let egui::Event::Touch { id, phase, pos, .. } = &event {
-                // After a double tap on the knob the rest of that tap is the reset's: withheld like
-                // the drag it began, so nothing moves the value again.
-                if self.slider_swallow == Some(*id) {
-                    if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
-                        self.slider_swallow = None;
-                    }
-                    ctx.request_repaint();
-                    continue;
-                }
-                // A finger that starts on a slider: a second tap on its knob within 0.8 s puts the
-                // control back to its default (the framework's double click, which a finger never
-                // reaches), otherwise the finger drags it. A new finger is looked at even while another
-                // is still tracked: at an idle frame rate both taps of a double tap often arrive in one
-                // batch, so the first tap's release had not been seen when the second one began.
-                if let egui::TouchPhase::Start = phase
-                    && let Some((name, rect)) = self.inner.slider_at(*pos)
-                {
-                    let name = name.to_string();
-                    let knob = self.inner.placed_rect(&format!("sliderThumb:{name}")).map(|r| r.center());
-                    let on_knob = knob.is_some_and(|at| at.distance(*pos) <= 30.0);
-                    let again = self
-                        .last_slider_tap
-                        .as_ref()
-                        .is_some_and(|(last, when, at)| last == &name && touch_time - when <= 1.0 && at.distance(*pos) <= 30.0);
-                    if again {
-                        self.inner.reset_slider(&name);
-                        self.last_slider_tap = None;
-                        self.slider_swallow = Some(*id);
-                        continue;
-                    }
-                    self.last_slider_tap = on_knob.then(|| (name.clone(), touch_time, *pos));
-                    let anchor = knob
-                        .filter(|_| on_knob)
-                        .map(|centre| (centre.x, self.inner.slider_value(&name).unwrap_or(0.0)));
-                    self.slider_touch = Some((*id, name, rect, anchor));
-                }
-                if self.slider_touch.as_ref().is_some_and(|(finger, ..)| finger == id) {
-                    self.slider_phase = match phase {
-                        egui::TouchPhase::Start => lightcraft_ui_egui::TouchDrag::Start,
-                        egui::TouchPhase::Move => lightcraft_ui_egui::TouchDrag::Move,
-                        egui::TouchPhase::End | egui::TouchPhase::Cancel => lightcraft_ui_egui::TouchDrag::End,
-                    };
-                    self.slider_at = *pos;
-                    // a finger that is down wants the next frame now, as `touches` would ask
-                    ctx.request_repaint();
-                    continue;
-                }
-            }
-            // A finger on a slider is the slider's: the pointer events egui-winit makes for the
-            // same touch would scroll the panel under it (and the framework's own slider), so they
-            // go with the touch while that finger is down.
-            if (self.slider_touch.is_some() || self.slider_swallow.is_some())
-                && matches!(event, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. })
-            {
-                continue;
-            }
-            events.push(event);
+        self.panel_touch.filter(&mut self.inner, ctx, raw, self.touches);
+        if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
+            self.gesture.cancel();
+            self.touches = 0;
+            self.touch_origins.clear();
+            self.long_press = None;
+            self.two_finger = None;
+            self.inner.multi_touch = false;
         }
-        raw.events = events;
         for event in &raw.events {
             if let egui::Event::Touch { id, phase, pos, .. } = event {
                 match phase {
                     egui::TouchPhase::Start => {
                         self.touches = self.touches.saturating_add(1);
+                        // From the second finger on this is a two-finger gesture: the first finger's
+                        // release arrives as a click that would zoom the loupe or open a grid photo,
+                        // and a two-finger tap means its context menu only (set here, before the
+                        // panels draw in this frame, and held a moment after the hand leaves).
+                        if self.touches >= 2 {
+                            self.inner.multi_touch = true;
+                            self.multi_touch_until = now + 0.5;
+                        } else {
+                            // a new gesture's first finger: its tap is a tap
+                            self.inner.multi_touch = false;
+                            self.multi_touch_until = 0.0;
+                        }
                         let viewer = self.inner.ui.tool.is_empty()
                             && self.inner.ui.view == lightcraft_ui_egui::state::ViewMode::Detail
                             && !matches!(
                                 self.inner.ui.right,
                                 lightcraft_ui_egui::state::RightPanel::Crop | lightcraft_ui_egui::state::RightPanel::Masking
                             )
-                            && self.inner.image_rect.is_some_and(|r| r.contains(*pos));
+                            && self.inner.ui.dialog.is_none()
+                            && self.inner.canvas_rect.is_some_and(|r| r.contains(*pos));
                         if self.touches == 1 {
                             self.gesture.start(now, [pos.x, pos.y], viewer);
                             self.touch_origins.clear();
                             self.touches_moved = false;
+                            self.touch_moves = 0;
                             self.long_press = Some((now, *pos, false));
                             self.touch_at = *pos;
                             self.two_finger = None;
@@ -1961,9 +1914,23 @@ impl eframe::App for App {
                             }
                         }
                         self.touch_origins.push((*id, *pos));
+                        let line = format!(
+                            "start id={} pos=({:.0},{:.0}) touches={} viewer={} tool={:?} view={:?} right={:?} onImage={}",
+                            id.0,
+                            pos.x,
+                            pos.y,
+                            self.touches,
+                            viewer,
+                            self.inner.ui.tool,
+                            self.inner.ui.view,
+                            self.inner.ui.right,
+                            self.inner.image_rect.is_some_and(|r| r.contains(*pos)),
+                        );
+                        self.diag(line);
                     }
                     egui::TouchPhase::Move => {
                         self.touch_at = *pos;
+                        self.touch_moves += 1;
                         self.gesture.move_to([pos.x, pos.y]);
                         if let Some((_, start)) = self.touch_origins.iter().find(|(t, _)| t == id)
                             && start.distance(*pos) > TAP_SLOP
@@ -1973,10 +1940,25 @@ impl eframe::App for App {
                     }
                     egui::TouchPhase::End => {
                         self.touches = self.touches.saturating_sub(1);
+                        let origin = self.touch_origins.iter().find(|(t, _)| t == id).map(|(_, p)| *p);
                         self.touch_origins.retain(|(t, _)| t != id);
-                        let direction = self.gesture.end([pos.x, pos.y], matches!(self.inner.ui.zoom, lightcraft_ui_egui::state::Zoom::Fit));
+                        let fit = matches!(self.inner.ui.zoom, lightcraft_ui_egui::state::Zoom::Fit);
+                        let direction = self.gesture.end([pos.x, pos.y], fit);
+                        let (dx, dy) = origin.map(|o| (pos.x - o.x, pos.y - o.y)).unwrap_or((0.0, 0.0));
+                        let line = format!(
+                            "end id={} pos=({:.0},{:.0}) d=({:.0},{:.0}) moves={} fit={} dir={} touches={}",
+                            id.0, pos.x, pos.y, dx, dy, self.touch_moves, fit, direction, self.touches
+                        );
+                        self.diag(line);
                         if direction != 0 {
-                            let _ = self.inner.run(if direction > 0 { "library.next" } else { "library.previous" }, json!({}));
+                            // The deferred pointer release belongs to the swipe. A click here
+                            // would zoom the new photo and disable the next swipe.
+                            self.inner.multi_touch = true;
+                            self.multi_touch_until = now + 0.5;
+                            let command = if direction > 0 { "library.next" } else { "library.previous" };
+                            if let Err(error) = self.inner.run(command, json!({})) {
+                                self.inner.toast_error(ctx, error);
+                            }
                         }
                         // both fingers lifted together, quickly and still: a two-finger tap
                         let two = self.two_finger;
@@ -2016,6 +1998,8 @@ impl eframe::App for App {
                         self.touches = self.touches.saturating_sub(1);
                         self.touch_origins.retain(|(t, _)| t != id);
                         self.gesture.cancel();
+                        let line = format!("cancel id={} pos=({:.0},{:.0}) moves={} touches={}", id.0, pos.x, pos.y, self.touch_moves, self.touches);
+                        self.diag(line);
                         if self.touches == 0 {
                             self.long_press = None;
                             self.two_finger = None;
@@ -2035,13 +2019,12 @@ impl eframe::App for App {
             // (the loupe's photo keeps its long press for the Original, a text field its
             // press-and-hold paste menu, and the Edit panel's sliders and curve their drags: a
             // press held on one of those must never be turned into a menu)
-            let on_photo = self.inner.image_rect.is_some_and(|r| r.contains(at));
+            // The last loupe rectangle can outlive a switch back to the grid.
+            let on_photo = self.inner.ui.view == lightcraft_ui_egui::state::ViewMode::Detail && self.inner.image_rect.is_some_and(|r| r.contains(at));
             // Only where a menu has something to act on: a photo in the grid or the filmstrip, or a
             // sidebar row. The right panel's sliders and curve take the finger as a drag of their own.
             let target = self.inner.widget_at(at);
-            let on_row = target.is_some_and(|name| {
-                name.starts_with("thumb:") || name.starts_with("film:") || name.starts_with("source:")
-            });
+            let on_row = target.is_some_and(|name| name.starts_with("thumb:") || name.starts_with("film:") || name.starts_with("source:"));
             if on_row && !on_photo && !self.inner.text_focus {
                 menu_at = Some(at);
             }
@@ -2052,7 +2035,7 @@ impl eframe::App for App {
         // Tell the app a finger is on the glass: a touch never presses egui's pointer, and the app
         // pauses its background preparation for motion — one preview prepared under the finger cost the
         // tablet a third of a second a frame, so a slider could not follow it.
-        self.inner.touch_down = self.touches > 0 || self.slider_touch.is_some() || self.slider_swallow.is_some();
+        self.inner.touch_down = self.touches > 0 || self.panel_touch.active();
         self.inner.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2067,7 +2050,6 @@ impl eframe::App for App {
             self.inner.renderer.set_screen_textures(textures);
         }
         let ctx = ui.ctx().clone();
-        let mut sync_ugreen = false;
         egui::Panel::top("android-storage").show(ui, |ui| {
             // NativeActivity may composite the status bar over the surface even
             // when decor fitting is enabled. Reserve its inset here so the
@@ -2076,11 +2058,21 @@ impl eframe::App for App {
             let inset = (ctx.content_rect().top() - ctx.viewport_rect().top()).max(0.0);
             ui.add_space(inset.max(28.0));
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open Folder").clicked() {
-                    self.request(&ctx, json!({"op":"open", "recursive":self.recursive}));
-                }
-                if ui.button("Refresh").clicked() {
-                    self.request(&ctx, json!({"op":"refresh", "recursive":self.recursive}));
+                let album = match self.inner.session.source {
+                    lightcraft_engine::LibrarySource::Album(id)
+                        if self.inner.session.catalog.album(id).is_some_and(|a| !a.folder && !a.is_smart()) =>
+                    {
+                        Some(id.0)
+                    }
+                    _ => None,
+                };
+                for (label, op) in [("Open Folder", "open"), ("Refresh", "refresh")] {
+                    let button = ui.add_enabled(self.importing.is_none(), egui::Button::new(label));
+                    lightcraft_ui_egui::widgets::register(ui, format!("button:{op}"), button.rect);
+                    if button.clicked() {
+                        let folders = album.filter(|_| op == "refresh").map(|id| super::sources::album_folders(&self.inner.session, id));
+                        self.request(&ctx, json!({"op":op, "recursive":self.recursive, "album":album, "folders":folders}));
+                    }
                 }
                 ui.checkbox(&mut self.recursive, "Subfolders");
                 // The window's own top bar hides under a narrow tablet layout and its sidebar
@@ -2099,16 +2091,6 @@ impl eframe::App for App {
                     } else {
                         self.inner.toast_error(&ctx, "Open an album first");
                     }
-                }
-                let sync_button = ui.button("Sync to UGREEN");
-                lightcraft_ui_egui::widgets::register(ui, "button:ugreenSync", sync_button.rect);
-                if sync_button.clicked() {
-                    sync_ugreen = true;
-                }
-                let settings_button = ui.button("UGREEN Settings");
-                lightcraft_ui_egui::widgets::register(ui, "button:ugreenSettings", settings_button.rect);
-                if settings_button.clicked() {
-                    self.ugreen_ui.open = true;
                 }
                 // Check the LAN build server for a newer APK; the host downloads it and asks the
                 // system to install it over this build (same signing key).
@@ -2150,6 +2132,7 @@ impl eframe::App for App {
             });
         });
         // Destination progress for the album on screen: the dot is the summary, this is the detail.
+        let mut retry_album = None;
         let status_album = match self.inner.session.source {
             lightcraft_engine::LibrarySource::Album(id) => Some(id),
             _ => None,
@@ -2184,7 +2167,9 @@ impl eframe::App for App {
             } else {
                 status.label.clone()
             };
-            let mut retry = false;
+            if !live && status.error.is_some() {
+                retry_album = Some(album.0);
+            }
             egui::Panel::top("destination-status").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     // The strip is only shown for an album with a destination: orange while its
@@ -2210,11 +2195,6 @@ impl eframe::App for App {
                             ui.label(format!("↑ {}", speed_text(self.speed)));
                         }
                     }
-                    // A stored failure belongs to the last finished attempt: while a job runs it
-                    // would sit next to live progress and look like this attempt already failed.
-                    if !live && status.error.is_some() {
-                        retry = true;
-                    }
                 });
                 if !live && let Some(error) = &status.error {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -2232,18 +2212,9 @@ impl eframe::App for App {
                     };
                     ui.colored_label(lightcraft_ui_egui::theme::Tokens::get(ui.ctx()).caution, text);
                 }
-                if retry {
-                    let retry_button = ui.button("Retry sync");
-                    lightcraft_ui_egui::widgets::register(ui, "button:ugreenRetry", retry_button.rect);
-                    if retry_button.clicked()
-                        && let Err(e) = self.sync_album_to_ugreen(album.0)
-                    {
-                        self.inner.toast_error(&ctx, e);
-                    }
-                }
             });
         }
-        // While a sync runs, offer Pause all: it pauses each album exactly like its own menu item.
+        // Keep progress visible while the controls live together in the UGREEN menu.
         if !self.sync_jobs.is_empty() {
             let active = self.sync_jobs.len();
             let completed: u64 = self.sync_jobs.iter().map(|job| job.progress.completed.load(Ordering::Relaxed)).sum();
@@ -2254,16 +2225,34 @@ impl eframe::App for App {
             egui::Panel::top("sync-summary").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("{active} album(s) · {} / {} · ↑ {}{eta}", size_text(completed), size_text(total), speed_text(self.speed)));
-                    let pause_button = ui.button("Pause all");
-                    lightcraft_ui_egui::widgets::register(ui, "button:ugreenPause", pause_button.rect);
-                    if pause_button.clicked() {
-                        self.pause_all_albums();
-                    }
                 });
             });
         }
+        self.inner.services.host_menu = Some(lightcraft_ui_egui::menubar::HostMenu {
+            title: "UGREEN",
+            items: vec![
+                ("ugreen.sync", "Sync to UGREEN", status_album.is_some()),
+                ("ugreen.retry", "Retry sync", retry_album.is_some()),
+                ("ugreen.pause", "Pause all", !self.sync_jobs.is_empty()),
+                ("ugreen.settings", "UGREEN Settings", true),
+            ],
+            selected: None,
+        });
         self.inner.ui(ui);
-        if sync_ugreen {
+        let action = self.inner.services.host_menu.as_mut().and_then(|menu| menu.selected.take());
+        match action {
+            Some("ugreen.settings") => self.ugreen_ui.open = true,
+            Some("ugreen.pause") => self.pause_all_albums(),
+            Some("ugreen.retry") => {
+                if let Some(album) = retry_album
+                    && let Err(e) = self.sync_album_to_ugreen(album)
+                {
+                    self.inner.toast_error(&ctx, e);
+                }
+            }
+            _ => {}
+        }
+        if action == Some("ugreen.sync") {
             if let lightcraft_engine::LibrarySource::Album(id) = self.inner.session.source {
                 match self.resume_album(id.0) {
                     Ok(()) => {
@@ -2324,7 +2313,12 @@ impl eframe::App for App {
                     if ui.button("Disconnect").clicked() {
                         disconnect = true;
                     }
-                    ui.checkbox(&mut self.ugreen_ui.auto_sync, "Sync edits automatically");
+                    if ui.checkbox(&mut self.ugreen_ui.auto_sync, "Sync edits automatically").changed() {
+                        let value: &[u8] = if self.ugreen_ui.auto_sync { b"on" } else { b"off" };
+                        if let Err(error) = self.store.write_atomic("ugreen-auto-sync", value) {
+                            self.inner.toast_error(&ctx, format!("Could not save the automatic sync setting: {error}"));
+                        }
+                    }
                 });
                 ui.separator();
                 ui.label("Shared destination folder (an album folder is created below it):");

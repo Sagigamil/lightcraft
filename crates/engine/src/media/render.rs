@@ -79,16 +79,23 @@ pub type OnlineOnlyCheck = fn(&std::path::Path) -> bool;
 pub struct CacheOnly {
     /// Whether the original is online only.
     pub check: OnlineOnlyCheck,
-    /// The job's key in the thumbnail cache at the largest size, which Build Previews keeps: shrunk, it answers a
-    /// job for a smaller size whose own picture is not kept.
-    pub larger: Option<Hash128>,
+    /// Larger buckets of this exact develop look. Only thumbnail jobs have these.
+    pub larger: Option<LargerThumbs>,
 }
 
+#[derive(Clone, Copy)]
+pub struct LargerThumbs(pub [Option<Hash128>; super::THUMB_SIZES.len() - 1]);
+
 impl CacheOnly {
-    /// The picture kept at the larger size, shrunk to `edge`.
-    pub fn kept_larger(&self, cache: &PreviewCache, edge: usize) -> Option<Rgba8> {
-        let img = cache.get(self.larger?)?;
-        fit_cached(&img, edge, edge)
+    /// A grid and filmstrip can ask for different sizes of one photo. Try the
+    /// nearest larger bucket before opening the source again. Embedded JPEGs
+    /// have a separate namespace and can only satisfy an embedded request.
+    pub(super) fn kept_larger(&self, cache: &PreviewCache, generation: u64, edge: usize, embedded: bool) -> Option<Rgba8> {
+        self.larger?.0.into_iter().flatten().find_map(|key| {
+            let key = if embedded { super::quick::embedded_thumb_key(key) } else { key };
+            let image = cache.get_at(generation, key)?;
+            fit_cached(&image, edge, edge)
+        })
     }
 }
 
@@ -473,16 +480,16 @@ impl RenderJob {
                 slide_photo: None,
             };
         }
-        if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
-            && (only.check)(std::path::Path::new(path))
-        {
+        if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin) {
             if let Some((cache, _)) = &self.cache
-                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
+                && let Some(image) = only.kept_larger(cache, self.cache_generation, self.request.max_w.max(self.request.max_h), false)
             {
                 let histogram = Histogram::of_srgb8(&image);
                 return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None }), ..self.failed(String::new()) };
             }
-            return self.failed(ONLINE_ONLY.to_string());
+            if (only.check)(std::path::Path::new(path)) {
+                return self.failed(ONLINE_ONLY.to_string());
+            }
         }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it), else rendered from `source` below

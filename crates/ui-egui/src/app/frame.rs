@@ -95,12 +95,9 @@ impl LightcraftApp {
         let motion = self.touch_down
             || typing
             || ctx.input(|i| {
-                i.pointer.any_down()
-                    || i.pointer.any_released()
-                    || i.smooth_scroll_delta != egui::Vec2::ZERO
-                    || i.pointer.velocity().length() > 1.0
+                i.pointer.any_down() || i.pointer.any_released() || i.smooth_scroll_delta != egui::Vec2::ZERO || i.pointer.velocity().length() > 1.0
             });
-        let settle_id = egui::Id::new("lc-background-settled");
+        let settle_id = egui::Id::unique("lc-background-settled");
         let settled_until = ctx.data(|d| d.get_temp::<f64>(settle_id)).unwrap_or(0.0);
         let busy = motion || now < settled_until;
         if motion {
@@ -160,12 +157,28 @@ impl LightcraftApp {
         self.slideshow_tick(ctx, now);
         let t = monotonic_ms();
         self.prep_index_wake(ctx, now);
+        self.perf.pumps.clear();
         if !busy {
+            let t = monotonic_ms();
             panels::denoise::pump_background(self, ctx, now);
+            let ms = monotonic_ms() - t;
+            self.perf.pumps.push(("denoise", ms));
+            let t = monotonic_ms();
             panels::aidefringe::pump_background(self, ctx, now);
+            let ms = monotonic_ms() - t;
+            self.perf.pumps.push(("defringe", ms));
+            let t = monotonic_ms();
             panels::faces::pump_background(self, ctx, now);
+            let ms = monotonic_ms() - t;
+            self.perf.pumps.push(("faces", ms));
+            let t = monotonic_ms();
             panels::locations::pump(self, ctx, now);
+            let ms = monotonic_ms() - t;
+            self.perf.pumps.push(("locations", ms));
+            let t = monotonic_ms();
             focus_scan::pump(self, ctx, now);
+            let ms = monotonic_ms() - t;
+            self.perf.pumps.push(("focus", ms));
         }
         self.perf.pumps_ms = monotonic_ms() - t;
         // auto import: list the watched folder every few seconds (on a worker thread: it may be on
@@ -660,6 +673,17 @@ impl LightcraftApp {
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
         self.ui.mask_hover_prev = self.ui.mask_hover.take();
         self.end_stale_mask_preview();
+        // A tablet's centred search field can leave too little room even for File. Give the
+        // host's menu a row of its own, inside the same modal/input boundary as the shell.
+        if self.services.host_menu.is_some() && !self.native_menu && self.ui.slideshow.is_none() {
+            let t = crate::theme::Tokens::get(&ctx);
+            egui::Panel::top("host-menu")
+                .exact_size(t.top_bar_h)
+                .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
+                .show(background, |ui| {
+                    crate::menubar::show_in_window(self, ui, ui.available_width());
+                });
+        }
         if self.ui.fullscreen {
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).

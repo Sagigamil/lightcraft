@@ -1387,6 +1387,14 @@ const TITLE_GAP: f32 = 24.0;
 /// little for a title beside the "…" one, as the old bar showed one "Menu" button whatever the room.
 const MENU_MIN: f32 = 48.0;
 
+/// A final menu contributed by the host. The host takes the selected id after the frame.
+pub struct HostMenu {
+    pub title: &'static str,
+    /// Stable id, caption and whether the command is currently available.
+    pub items: Vec<(&'static str, &'static str, bool)>,
+    pub selected: Option<&'static str>,
+}
+
 /// Width of the in-window menu bar's titles.
 pub fn bar_width(ui: &egui::Ui) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -1422,7 +1430,22 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
     use craft::ui::contract::{Props as _, Show as _};
     use craft::ui::menu::{MenuBar, MenuTitle};
 
-    let bar = menu_bar(app);
+    let mut bar = menu_bar(app);
+    if let Some(host) = &app.services.host_menu {
+        let items = host
+            .items
+            .iter()
+            .map(|&(id, label, enabled)| MenuNode::Item {
+                id: id.into(),
+                params: Value::Null,
+                label: label.into(),
+                shortcut: None,
+                enabled,
+                checked: None,
+            })
+            .collect();
+        bar.push((host.title.into(), items));
+    }
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     let clicked: Clicked = Default::default();
     // The bar's own keys (F10, a lone Alt, Alt+letter or digit) are off: the app binds Alt+digit and holds Alt for
@@ -1430,7 +1453,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
     let keys = false;
     // (the panel's own height: not the row's, which this bar helps to size)
     let height = ui.max_rect().height().min(48.0);
-    let width = if max_width >= bar_width(ui) { max_width } else { MENU_MIN };
+    let width = if app.services.host_menu.is_some() || max_width >= bar_width(ui) { max_width } else { MENU_MIN };
     let room = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
     let (shown, record) = craft::ui::runtime::inspect::record(ui, egui::Id::unique("lc-menubar-inspect"), |ui| {
         let titles: Vec<MenuTitle<'_>> = bar
@@ -1466,7 +1489,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
             response.id = element.id;
             response.rect = element.rect;
             response.interact_rect = hit;
-            match MENUS.iter().find(|title| crate::i18n::tr(title) == name) {
+            match bar.iter().map(|(title, _)| title).find(|title| crate::i18n::tr(title) == name) {
                 Some(title) => {
                     shown_titles += 1;
                     crate::widgets::register_response(format!("menu:{title}"), element.rect, &response);
@@ -1479,6 +1502,12 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         }
     }
     if let Some((id, params)) = clicked.into_inner() {
+        if let Some(host) = &mut app.services.host_menu
+            && let Some(&(command, _, true)) = host.items.iter().find(|(command, _, _)| *command == id)
+        {
+            host.selected = Some(command);
+            return used;
+        }
         let r = run_item(app, &id, params);
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing

@@ -173,7 +173,9 @@ shared folder.
 
 ### Android
 
-The Android app now has **UGREEN Settings** in its toolbar:
+On Android, open **UGREEN → UGREEN Settings** at the end of the top menu bar.
+**Sync to UGREEN**, **Retry sync** and **Pause all** are in the same menu.
+The progress strip stays visible during sync.
 
 - UGREENlink ID or direct URL, UGOS username, password (hidden), OTP.
 - On success it stores only the keepalive session, AES-GCM encrypted with a key in

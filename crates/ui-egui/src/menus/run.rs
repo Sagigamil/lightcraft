@@ -172,6 +172,15 @@ fn parent_param(p: &Value) -> Option<u64> {
     p.get("parent").and_then(Value::as_u64)
 }
 
+/// Use the album that opened the picker even if the user navigates while the host scans.
+fn request_host_folder(app: &mut LightcraftApp, params: &Value) {
+    let album = params.get("album").and_then(Value::as_u64).or_else(|| match app.session.source {
+        lightcraft_engine::LibrarySource::Album(id) if app.session.catalog.album(id).is_some_and(|a| !a.folder && !a.is_smart()) => Some(id.0),
+        _ => None,
+    });
+    app.ui.request_folder_import = Some(crate::state::FolderImport { album });
+}
+
 /// `file.addPhotos` / `file.addFolder` / `file.addFromDevice` `{album?}`: the review of the scan
 /// just started opens with that album chosen (an album's context menu ▸ Import ▸ …). An error
 /// means another scan is running.
@@ -2204,6 +2213,10 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             if crate::lightroom_import::is_running(app) {
                 return Some(Err("finish Lightroom catalog import before adding photos".into()));
             }
+            if app.services.host_folder_import && p.get("paths").is_none() {
+                request_host_folder(app, p);
+                return Some(Ok(Value::Null));
+            }
             let paths = match p.get("paths").and_then(Value::as_array) {
                 Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
                 None => {
@@ -2338,12 +2351,8 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             // a folder (searched recursively) into the import review
             // A host that picks folders itself (Android's SAF) asked to be told which album wanted
             // one: it opens its own picker and imports into it.
-            if p.get("path").is_none()
-                && app.services.pick_folder.is_none()
-                && app.services.host_folder_import
-                && let Some(album) = p.get("album").and_then(Value::as_u64)
-            {
-                app.ui.request_folder_import = Some(album);
+            if p.get("path").is_none() && app.services.host_folder_import {
+                request_host_folder(app, p);
                 return Some(Ok(Value::Null));
             }
             let path = match p.get("path").and_then(Value::as_str) {

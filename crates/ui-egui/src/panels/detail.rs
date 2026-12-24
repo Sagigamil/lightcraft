@@ -300,7 +300,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // once it is ready (nothing is committed)
     let hover_key = request_hover(app, &ask, [sw, sh]);
     // A screenshot can paint a hidden desktop viewport without needing its neighbours.
-    let prepare_neighbours = !interacting && !app.defer_previews(ui.ctx());
+    let prepare_neighbours = !app.touch_down && !interacting && !app.defer_previews(ui.ctx());
     if prepare_neighbours {
         prefetch_neighbours(app, id, main_area, ppp, texture_side, !crop_tool);
     }
@@ -704,7 +704,9 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
         }
         let n = prefetch_slot(at);
         let Some(mut job) = neighbour_job(app, nid, main_area, ppp, texture_side, with_crop) else { continue };
-        if develop {
+        // Tablets have a small source cache and may need a provider round trip to
+        // decode a neighbour. Keep using matching on-disk views while browsing Edit.
+        if develop && !app.ui.touch_ui {
             job.view_cache = None;
         }
         // (asked for already, in this slot: queued, running or made)
@@ -1644,7 +1646,6 @@ fn loupe_margin(fullscreen: bool, crop_tool: bool) -> f32 {
     }
 }
 
-
 /// Whether the file name's spinner should run: what is shown is a stand-in and a render for it is
 /// still on its way. The engine marks a *prepared view render* `quick` too — its pixels come from
 /// the preview cache — but that one is the picture, not a stand-in: spinning for it never stopped
@@ -2030,6 +2031,11 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
 /// The loupe's own click and drag (also Space's hand over a tool, `space_hand`): a click toggles
 /// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
 pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response, img: Rect, canvas: Rect) {
+    // A two-finger tap opens its menu, it does not also zoom: the first finger's release arrives
+    // as a click before the menu is injected, and the host says the gesture had two fingers.
+    if app.multi_touch {
+        return;
+    }
     let zoomed = zoomed(img, canvas);
     if resp.double_clicked() || (resp.clicked() && !zoomed) {
         if let Some(q) = resp.interact_pointer_pos() {

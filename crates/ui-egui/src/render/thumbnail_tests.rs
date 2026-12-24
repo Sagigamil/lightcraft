@@ -545,7 +545,7 @@ fn a_missing_raw_edited_and_undone_asks_for_its_preview_again_when_found_back() 
     app.renderer.pool = JobPool::new(0);
     app.session.media.preview_loader = Some(Arc::new(|_, _| None));
     app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("No such file or directory (os error 2)".into())));
-    app.session.media.availability.set_probe(Arc::new(|_| false));
+    app.session.media.availability.set_probe(Arc::new(|_| Some(false)));
     let id = PhotoId(1);
     request(&mut app);
     assert_eq!(app.renderer.pool.run_inline(1), 1);
@@ -566,7 +566,7 @@ fn a_missing_raw_edited_and_undone_asks_for_its_preview_again_when_found_back() 
 
     app.run("edit.undo", serde_json::json!({})).unwrap();
     app.renderer.poll(&ctx, &mut app.session);
-    app.session.media.availability.set_probe(Arc::new(|_| true));
+    app.session.media.availability.set_probe(Arc::new(|_| Some(true)));
     app.renderer.poll(&ctx, &mut app.session);
     request(&mut app);
     assert!(app.renderer.is_pending(Slot::ThumbQuick(id)), "found back: the preview is asked for again");
@@ -2276,7 +2276,7 @@ fn raw_loupe(n: u64) -> (crate::LightcraftApp, egui::Context) {
 }
 
 /// The look-ahead with every photo allowed (the default preparation settings).
-const ALL: crate::panels::detail::Prepare = crate::panels::detail::Prepare::Photos(lightcraft_engine::prep::Scope::All);
+const ALL: crate::panels::detail::Prepare = crate::panels::detail::Prepare::Photos(lightcraft_engine::prep::Scope::All, 5);
 
 fn quick(app: &mut crate::LightcraftApp, id: u64, edge: usize) -> QuickJob {
     app.session.quick_view_job(PhotoId(id), edge, true).unwrap()
@@ -2296,6 +2296,10 @@ fn the_look_ahead_prepares_only_what_the_preparation_settings_allow() {
     let ahead = |r: &Renderer| r.quick_tried.keys().filter(|s| matches!(s, Slot::QuickAhead(_))).count();
     look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(5, Scope::All));
     assert_eq!(ahead(&app.renderer), 3, "photos 2 to 4 are made ahead");
+    app.ui.touch_ui = true;
+    look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(1, Scope::All));
+    assert_eq!(ahead(&app.renderer), 1, "a tablet limits provider reads to the chosen distance");
+    app.ui.touch_ui = false;
     // the photo on screen only: nothing ahead, and what was queued goes
     look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(0, Scope::OnScreen));
     assert_eq!(ahead(&app.renderer), 0, "nothing is made ahead for the photo on screen only");

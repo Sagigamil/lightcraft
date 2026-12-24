@@ -101,7 +101,7 @@ public final class MainActivity extends NativeActivity {
             if (waiting != null) waiting.countDown();
             return;
         }
-        // the album travels with this pick only: a cancelled pick or a later Refresh has none
+        // A cancelled picker must not assign its album to a later request.
         long album = request == OPEN ? openAlbum : -1;
         if (request == OPEN) openAlbum = -1;
         if (result != RESULT_OK || data == null || data.getData() == null) return;
@@ -115,7 +115,15 @@ public final class MainActivity extends NativeActivity {
                 event("albumDestination", uri.toString());
             } else {
                 prefs.edit().putString(request == OPEN ? "source" : "destination", uri.toString()).commit();
-                if (request == OPEN) scan(uri, album); else {
+                if (request == OPEN) {
+                    if (album >= 0) {
+                        String key = "albumSources." + album;
+                        Set<String> roots = new HashSet<>(prefs.getStringSet(key, Collections.emptySet()));
+                        roots.add(uri.toString());
+                        prefs.edit().putStringSet(key, roots).apply();
+                    }
+                    scan(Collections.singleton(uri.toString()), album, recursive);
+                } else {
                     prefs.edit().putBoolean("createDocument", false).apply();
                     event("destination", uri.toString());
                     event("notice", "Export folder selected. Open File > Export to save photos.");
@@ -123,18 +131,29 @@ public final class MainActivity extends NativeActivity {
             }
         } catch (Exception e) { event("error", "Folder permission: " + e); }
     }
-    private void scan(Uri root, long album) {
+    // One result per request, including when Refresh scans several folders of the same album.
+    // Capture subfolder mode before queuing the work. A later picker can change it.
+    private void scan(Collection<String> roots, long album, boolean subfolders) {
+        event("notice", "Scanning for photos…");
         worker.execute(() -> {
+            JSONArray files = new JSONArray();
+            int scanned = 0;
+            for (String path : roots) {
+                try {
+                    Uri root = Uri.parse(path);
+                    walk(root, DocumentsContract.getTreeDocumentId(root), files, new HashSet<>(), 0, subfolders);
+                    scanned++;
+                } catch (Exception e) { event("error", "Cannot scan folder. Reopen it to check access: " + e); }
+            }
+            if (scanned == 0 && files.length() == 0) return;
             try {
-                JSONArray files = new JSONArray();
-                walk(root, DocumentsContract.getTreeDocumentId(root), files, new HashSet<>(), 0);
-                JSONObject found = new JSONObject().put("kind", "files").put("files", files).put("tree", root.toString());
+                JSONObject found = new JSONObject().put("kind", "files").put("files", files);
                 if (album >= 0) found.put("album", album);
                 events.add(found);
-            } catch (Exception e) { event("error", "Reopen Folder to authorize access: " + e); }
+            } catch (org.json.JSONException e) { event("error", "Could not prepare the folder listing: " + e); }
         });
     }
-    private void walk(Uri tree, String parent, JSONArray files, Set<String> seen, int depth) throws Exception {
+    private void walk(Uri tree, String parent, JSONArray files, Set<String> seen, int depth, boolean subfolders) throws Exception {
         if (depth > 64 || !seen.add(parent)) return;
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
         String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -144,7 +163,7 @@ public final class MainActivity extends NativeActivity {
             while (c.moveToNext()) {
                 String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    if (recursive) walk(tree, id, files, seen, depth + 1);
+                    if (subfolders) walk(tree, id, files, seen, depth + 1, true);
                 } else if (name != null && EXTENSIONS.contains(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT))) {
                     if (files.length() >= 100000) throw new IOException("Folder scan limit is 100000 photos");
                     files.put(new JSONObject().put("uri", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString())
@@ -625,13 +644,33 @@ public final class MainActivity extends NativeActivity {
                     r.put("value", ignoring); break;
                 }
                 case "refresh": {
-                    recursive = q.optBoolean("recursive");
-                    String root = prefs.getString("source", ""); if (!root.isEmpty()) scan(Uri.parse(root), -1); break;
+                    long album = q.optLong("album", -1);
+                    boolean subfolders = q.optBoolean("recursive");
+                    Set<String> roots = new TreeSet<>();
+                    if (album >= 0) {
+                        roots.addAll(prefs.getStringSet("albumSources." + album, Collections.emptySet()));
+                        // Albums created before per-album picks can recover their own SAF folders.
+                        JSONArray previous = q.optJSONArray("folders");
+                        if (roots.isEmpty() && previous != null) {
+                            for (int i = 0; i < previous.length(); i++) roots.add(previous.getString(i));
+                        }
+                    } else {
+                        String last = prefs.getString("source", "");
+                        if (!last.isEmpty()) roots.add(last);
+                    }
+                    if (roots.isEmpty()) {
+                        recursive = subfolders;
+                        openAlbum = album;
+                        picker(OPEN);
+                    } else {
+                        scan(roots, album, subfolders);
+                    }
+                    break;
                 }
                 case "read": r.put("path", materialize(Uri.parse(q.getString("uri"))).getAbsolutePath()); break;
                 case "exists": {
                     try (Cursor c = getContentResolver().query(Uri.parse(q.getString("uri")), new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
-                        r.put("exists", c != null && c.moveToFirst());
+                        if (c != null) r.put("exists", c.moveToFirst());
                     } break;
                 }
                 // Keystore-backed values (the UGREEN keepalive session; never a password).
