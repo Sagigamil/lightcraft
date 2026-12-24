@@ -718,6 +718,22 @@ public final class MainActivity extends NativeActivity {
                 }
                 // Check the LAN build server for a newer APK and hand it to the system installer.
                 case "update": Updater.start(this); r.put("value", true); break;
+                case "browser": {
+                    Uri url = Uri.parse(q.getString("url"));
+                    if (!"https".equalsIgnoreCase(url.getScheme()) || url.getHost() == null)
+                        throw new IOException("Only secure website links are supported");
+                    runOnUiThread(() -> {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE));
+                        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                            android.content.ClipboardManager manager = getSystemService(android.content.ClipboardManager.class);
+                            if (manager == null) { event("error", "No browser available"); return; }
+                            manager.setPrimaryClip(android.content.ClipData.newPlainText("LightCraft link", url.toString()));
+                            event("notice", "No browser available. Link copied to clipboard.");
+                        }
+                    });
+                    break;
+                }
                 case "pickPresets": photoPicker(PRESETS, true); break;
                 case "pickKeywords": photoPicker(KEYWORDS, false); break;
                 case "keywordDestination": keywordDestination(); break;

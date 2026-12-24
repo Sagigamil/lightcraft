@@ -488,6 +488,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let presets = bridge.clone();
     let keywords = bridge.clone();
     let save_keywords = bridge.clone();
+    let browser = bridge.clone();
     let locate_bridge = bridge.clone();
     let destination_bridge = bridge.clone();
     let services = Services {
@@ -503,6 +504,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             let _ = save_keywords.call(json!({"op":"keywordDestination"}));
             None
         })),
+        open_url: Some(Box::new(move |url| browser.call(json!({"op":"browser", "url":url})).map(|_| ()))),
         pick_export_folder: Some(Box::new(move || {
             let _ = destination_bridge.call(json!({"op":"destination"}));
             None
