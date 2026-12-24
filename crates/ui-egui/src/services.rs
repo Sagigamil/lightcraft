@@ -133,6 +133,8 @@ pub struct Services {
     pub host_sync: bool,
     /// A host that has additional commands can put them after Help in a full-width menu row.
     pub host_menu: Option<crate::menubar::HostMenu>,
+    /// Local storage actions appear before the host's final network menu.
+    pub storage_menu: Option<crate::menubar::HostMenu>,
     /// Browser clipboard access can be denied. The host reports the outcome and offers a file via `write`.
     pub copy_file_paths: Option<CopyFilePaths>,
     pub write: Option<WriteFn>,

@@ -70,6 +70,8 @@ fn tablet_menus_are_visible_above_the_search_bar_in_both_orientations() {
     for (width, height) in [(800.0, 1280.0), (1280.0, 800.0)] {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
         app.ui.touch_ui = true;
+        app.services.storage_menu =
+            Some(crate::menubar::HostMenu { title: "Storage", items: vec![("storage.add", "Add Album from Destination…", true)], selected: None });
         app.services.host_menu =
             Some(crate::menubar::HostMenu { title: "UGREEN", items: vec![("ugreen.settings", "UGREEN Settings", true)], selected: None });
         let mut view = HeadlessView::new();
@@ -78,7 +80,7 @@ fn tablet_menus_are_visible_above_the_search_bar_in_both_orientations() {
             host_frame(width, height, &mut app, &mut view, f64::from(frame) / 60.0);
         }
         let mut right = 0.0;
-        for title in crate::menubar::MENUS.iter().copied().chain(["UGREEN"]) {
+        for title in crate::menubar::MENUS.iter().copied().chain(["Storage", "UGREEN"]) {
             let rect = app.widget_rect(&format!("menu:{title}")).unwrap_or_else(|| panic!("{title} missing at {width}"));
             assert!(rect.left() >= right && rect.right() <= width && rect.top() >= HOST_BAR, "{title} {rect:?}");
             right = rect.right();
