@@ -1781,7 +1781,8 @@ impl eframe::App for App {
             if self.importing.is_some() {
                 self.inner.toast_error(ctx, "An import is already in progress. Cancel it or wait before adding photos.");
             } else {
-                self.request(ctx, json!({"op":"open", "recursive":self.recursive, "album":album}));
+                let op = if request.individual { "photos" } else { "open" };
+                self.request(ctx, json!({"op":op, "recursive":self.recursive, "album":album}));
             }
         }
         // Sync Now / Resume sync from an album's destination menu: start our background job.

@@ -45,15 +45,15 @@ fn tablet_import_uses_the_requested_album_and_never_the_export_picker() {
     assert!(app.run("app.openLibrary", json!({})).is_err());
     assert!(app.run("app.newLibrary", json!({})).is_err());
     app.run("file.addFolder", json!({})).unwrap();
-    assert_eq!(app.ui.request_folder_import.take(), Some(FolderImport { album: None }));
+    assert_eq!(app.ui.request_folder_import.take(), Some(FolderImport { album: None, individual: false }));
     let a = app.run("album.create", json!({"name":"Trip"})).unwrap()["id"].as_u64().unwrap();
     let b = app.run("album.create", json!({"name":"Best"})).unwrap()["id"].as_u64().unwrap();
     app.run("library.source", json!({"kind":"album","id":a})).unwrap();
-    for command in ["file.addFolder", "file.addPhotos"] {
+    for (command, individual) in [("file.addFolder", false), ("file.addPhotos", true)] {
         app.run(command, json!({})).unwrap();
-        assert_eq!(app.ui.request_folder_import.take(), Some(FolderImport { album: Some(a) }));
+        assert_eq!(app.ui.request_folder_import.take(), Some(FolderImport { album: Some(a), individual }));
         app.run(command, json!({"album":b})).unwrap();
-        assert_eq!(app.ui.request_folder_import.take(), Some(FolderImport { album: Some(b) }));
+        assert_eq!(app.ui.request_folder_import.take(), Some(FolderImport { album: Some(b), individual }));
         assert!(app.scan.is_none() && app.ui.dialog.is_none());
     }
 }
