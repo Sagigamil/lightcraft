@@ -583,6 +583,55 @@ function New-PanelsSuite {
 }
 
 function New-TouchSuite {
+    Add-Check 'File and the final UGREEN menu open by touch' {
+        Get-Inspect | Out-Null
+        $last = -1
+        foreach ($title in @('File', 'Edit', 'View', 'Photo', 'Window', 'Help', 'UGREEN')) {
+            $w = Get-Check "menu:$title"
+            Assert ([double]$w.rect[0] -gt $last) "menu $title is out of order"
+            $last = [double]$w.rect[0]
+        }
+        Assert (@(Find-Checks 'button:ugreen').Count -eq 0) 'UGREEN commands are still on the toolbar'
+        foreach ($title in @('File', 'UGREEN')) {
+            $p = Get-Pixels (Get-Check "menu:$title")
+            Invoke-Adb @('shell', 'input', 'tap', $p[0], $p[1]) | Out-Null
+            $prefix = if ($title -eq 'File') { 'menuitem:file.' } else { 'menuitem:ugreen.' }
+            Wait-State { @(Find-Checks $prefix).Count -gt 0 } "open $title menu" 10 | Out-Null
+            if ($title -eq 'UGREEN') {
+                foreach ($id in @('sync', 'retry', 'pause', 'settings')) { Get-Check "menuitem:ugreen.$id" | Out-Null }
+            }
+            Save-Shot (Join-Path $script:RunDir "menu-$title.png")
+            Control 'ui.key' @{ key = 'Escape' } | Out-Null
+            Wait-State { @(Find-Checks $prefix).Count -eq 0 } "close $title menu" 10 | Out-Null
+        }
+    }
+    Add-Check 'File scrolls without moving the album list behind it' {
+        $original = Get-Inspect
+        try {
+            Control 'ui.set' @{ view = 'photoGrid'; leftPanel = $true; tool = ''; right = 'none' } | Out-Null
+            # Constrain the logical height so File overflows even on a large tablet.
+            Control 'ui.zoomFactor' @{ factor = ([double]$original.window[1] / 571.0) } | Out-Null
+            Wait-State { (Get-Inspect).ui.leftPanel -and @(Find-Checks 'source:all').Count -gt 0 } 'album list' | Out-Null
+            Start-Sleep -Milliseconds 400
+            $p = Get-Pixels (Get-Check 'menu:File')
+            Invoke-Adb @('shell', 'input', 'tap', $p[0], $p[1]) | Out-Null
+            Wait-State { @(Find-Checks 'menuitem:file.findMissing').Count -gt 0 } 'File menu' | Out-Null
+            $rect = (Get-Check 'menu-level:1').rect
+            $albumY = [double](Get-Check 'source:all').rect[1]
+            $itemY = [double](Get-Check 'menuitem:file.findMissing').rect[1]
+            $x = [int](($rect[0] + 0.31 * $rect[2]) * $script:Ppp)
+            $from = [int](($rect[1] + 0.78 * $rect[3]) * $script:Ppp)
+            $to = [int](($rect[1] + 0.38 * $rect[3]) * $script:Ppp)
+            Invoke-Adb @('shell', 'input', 'swipe', $x, $from, $x, $to, 460) | Out-Null
+            Wait-State { [double](Get-Check 'menuitem:file.findMissing').rect[1] -lt ($itemY - 20) } 'File to scroll' 5 | Out-Null
+            Assert ([math]::Abs([double](Get-Check 'source:all').rect[1] - $albumY) -lt 1) 'album list moved behind File'
+        } finally {
+            Control 'ui.key' @{ key = 'Escape' } | Out-Null
+            Control 'ui.zoomFactor' @{ factor = 1.0 } | Out-Null
+            Control 'ui.set' @{ leftPanel = $original.ui.leftPanel; right = $original.ui.right } | Out-Null
+            Wait-State { [math]::Abs((Get-Inspect).window[1] - $original.window[1]) -lt 2 } 'restored scale' | Out-Null
+        }
+    }
     Add-Check 'raw tap opens the Detail view' {
         Set-View 'photoGrid'
         Wait-State { (Get-Inspect).ui.view -eq 'photoGrid' } 'the grid' | Out-Null
@@ -591,6 +640,21 @@ function New-TouchSuite {
         $p = Get-Pixels $cells[0]
         Invoke-Adb @('shell', 'input', 'tap', $p[0], $p[1]) | Out-Null
         Wait-State { (Get-Inspect).ui.view -eq 'detail' } 'a raw tap to open the photo' 10 | Out-Null
+    }
+    Add-Check 'swipes from the canvas margin advance and return without zooming' {
+        Control 'ui.set' @{ view = 'detail'; zoom = 'fit'; tool = ''; right = 'edit' } | Out-Null
+        Wait-State { (Get-Inspect).ui.zoom -eq 'fit' } 'a fitted photo' | Out-Null
+        $before = Get-Inspect
+        $canvas = $before.canvasRect
+        # Inside the canvas but above the fitted image, including portrait shots.
+        $y = [int](([double]$canvas[1] + 9) * $script:Ppp)
+        $left = [int](([double]$canvas[0] + 0.3 * [double]$canvas[2]) * $script:Ppp)
+        $right = [int](([double]$canvas[0] + 0.7 * [double]$canvas[2]) * $script:Ppp)
+        Invoke-Adb @('shell', 'input', 'swipe', $right, $y, $left, $y, 180) | Out-Null
+        Wait-State { (Get-Inspect).active -ne $before.active } 'the next photo after a swipe from the margin' 10 | Out-Null
+        Invoke-Adb @('shell', 'input', 'swipe', $left, $y, $right, $y, 180) | Out-Null
+        Wait-State { (Get-Inspect).active -eq $before.active } 'a swipe back to the first photo' 10 | Out-Null
+        Assert ((Get-Inspect).ui.zoom -eq 'fit') 'a swipe also zoomed the photo'
     }
     Add-Check 'raw swipe on the panel background scrolls it' {
         Set-View 'detail' 'edit' @('light')
@@ -607,9 +671,24 @@ function New-TouchSuite {
         $pyTo = [int][math]::Round(($y - 60.0) * $script:Ppp)
         Invoke-Adb @('shell', 'input', 'swipe', $px, $py, $px, $pyTo, 500) | Out-Null
         Start-Sleep -Milliseconds 600
-        Assert ((Get-Control 'light.exposure').value -eq $beforeValue) 'a swipe on the panel background moved a slider'
+        Assert ([double](Get-Control 'light.exposure').value -eq $beforeValue) 'a swipe on the panel background moved a slider'
         $afterY = [double](Get-Check 'slider:light.exposure').rect[1]
         Assert ($afterY -lt $beforeY) "the panel did not scroll (the slider row stayed at $afterY points)"
+    }
+    Add-Check 'vertical drag starting on the track scrolls without editing' {
+        Set-View 'detail' 'edit' @('light')
+        $id = 'light.exposure'
+        $track = Get-Check "slider:$id"
+        $start = [double]$track.rect[1]
+        $before = [double](Get-Control $id).value
+        $fraction = if ($before -gt 0) { 0.2 } else { 0.8 }
+        $px = [int][math]::Round(([double]$track.rect[0] + $fraction * [double]$track.rect[2]) * $script:Ppp)
+        $py = [int][math]::Round(($start + [double]$track.rect[3] / 2) * $script:Ppp)
+        $end = $py - [int](55 * $script:Ppp)
+        Invoke-Adb @('shell', 'input', 'swipe', $px, $py, $px, $end, 420) | Out-Null
+        Start-Sleep -Milliseconds 600
+        Assert ([double](Get-Control $id).value -eq $before) 'a vertical drag changed Exposure'
+        Assert ([double](Get-Check "slider:$id").rect[1] -lt $start) 'the track swallowed the vertical drag'
     }
     Add-Check 'raw drag on the slider follows the finger' {
         Set-View 'detail' 'edit' @('light')
@@ -663,6 +742,9 @@ function New-TouchSuite {
         Start-Sleep -Milliseconds 600
         Save-Shot (Join-Path $script:RunDir 'long-press.png')
         Assert ((Get-Inspect).ui.view -eq 'photoGrid') 'a long press opened the photo'
+        Wait-State { (Get-Inspect).menuOpen } 'the long-press menu' 10 | Out-Null
+        Control 'ui.key' @{ key = 'Escape' } | Out-Null
+        Wait-State { -not (Get-Inspect).menuOpen } 'the long-press menu to close' 10 | Out-Null
     }
     Add-Check 'hardware Backspace deletes one character' {
         Invoke-UiCommand 'dialog.newAlbum' @{ includeSelected = $false }
@@ -688,6 +770,32 @@ function New-TouchSuite {
         $tail = Read-Field $field
         Assert ($tail -eq 'q') "the last hardware Backspace left `"$tail`" in the field"
         Control 'ui.dialog.cancel' | Out-Null
+    }
+    # Last in the suite: it leaves the photo's menu open (the checks after it would have to close it).
+    Add-Check 'two-finger tap opens the menu and does not zoom' {
+        Set-View 'detail'
+        Wait-State { (Get-Inspect).ui.view -eq 'detail' } 'the Detail view' | Out-Null
+        # The simulated mouse can still hover an Edit control after the dialog closes.
+        # Move it to the photo so a tooltip cannot count as an open menu.
+        $area = (Get-Inspect).canvasRect
+        Control 'ui.move' @{ x = $area[0] + $area[2] / 2; y = $area[1] + $area[3] / 2 } | Out-Null
+        Start-Sleep -Milliseconds 500
+        Wait-State { $s = Get-Inspect; $s.imageRect -and -not $s.menuOpen } 'a photo with no overlay' 10 | Out-Null
+        $before = Get-Inspect
+        $img = $before.imageRect
+        Assert ($null -ne $img) 'no photo on screen to tap'
+        Assert (-not $before.menuOpen) 'a menu was already open before the tap'
+        $cx = ([double]$img[0]) + ([double]$img[2]) * 0.5
+        $cy = ([double]$img[1]) + ([double]$img[3]) * 0.5
+        # Two fingers a hand's width apart, as a hand makes them (the emulator's `input tap` makes
+        # one only). The host turns the pair into the photo's menu; the first finger's release must
+        # not also count as a click, which in the loupe zooms to 100 % (the tablet's bug).
+        Control 'ui.touch' @{ points = @(@($cx, $cy), @(($cx + 90.0), ($cy + 30.0))) } | Out-Null
+        Wait-State { (Get-Inspect).menuOpen } 'the context menu' 10 | Out-Null
+        $after = Get-Inspect
+        Assert ($after.menuOpen) 'the two-finger tap did not open the context menu'
+        Assert ("$($after.ui.zoom)" -eq "$($before.ui.zoom)") "the two-finger tap also changed the zoom: $($before.ui.zoom) -> $($after.ui.zoom)"
+        Save-Shot (Join-Path $script:RunDir 'two-finger-tap.png')
     }
 }
 
@@ -757,6 +865,8 @@ function Start-MockServer([int]$p) {
         $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
         $listener.Start()
         while ($true) {
+            # Leave Stop-Job a cancellation point after the client disconnects.
+            if (-not $listener.Pending()) { Start-Sleep -Milliseconds 25; continue }
             $client = $listener.AcceptTcpClient()
             $stream = $client.GetStream()
             $reader = New-Object System.IO.StreamReader($stream)
@@ -850,9 +960,10 @@ function Invoke-SelfTest {
         Write-Report $results | Out-Null
         return $good
     } finally {
+        # Unblock ReadLine before waiting for the server job to stop.
+        if ($script:Client) { $script:Client.Close() }
         Stop-Job $job -ErrorAction SilentlyContinue
         Remove-Job $job -Force -ErrorAction SilentlyContinue
-        if ($script:Client) { $script:Client.Close() }
     }
 }
 

@@ -12,14 +12,13 @@ use std::sync::{Arc, LazyLock};
 
 use super::LightcraftApp;
 
-/// Test-only: how many times one frame ran the title slot, the tool slot and the body. A window
-/// shell runs each once; a second run doubles the whole UI pass, which a tablet shows as lag.
+// Count each headless test's frames independently. Other tests also draw shells in parallel.
 #[cfg(test)]
-pub(crate) static RUNS_TITLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-pub(crate) static RUNS_TOOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-pub(crate) static RUNS_BODY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    pub(crate) static RUNS_TITLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static RUNS_TOOLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static RUNS_BODY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The embedded sizes, as JSON.
 const SIZES_JSON: &[u8] = br#"{
@@ -140,7 +139,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 }
                 ui.set_style(host_style.clone());
                 #[cfg(test)]
-                RUNS_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                RUNS_TITLE.set(RUNS_TITLE.get() + 1);
                 crate::panels::topbar::show(app, ui);
             },
         )
@@ -153,7 +152,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 }
                 ui.set_style(host_style.clone());
                 #[cfg(test)]
-                RUNS_TOOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                RUNS_TOOLS.set(RUNS_TOOLS.get() + 1);
                 crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
             },
         )
@@ -163,7 +162,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             ui.set_style(host_style.clone());
             #[cfg(test)]
-            RUNS_BODY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            RUNS_BODY.set(RUNS_BODY.get() + 1);
             crate::panels::library_problem::banner(app, ui);
             let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| crate::docking::show(app, ui));

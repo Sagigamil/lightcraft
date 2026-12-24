@@ -40,13 +40,13 @@ pub struct LookAhead {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Prepare {
     Nothing,
-    Photos(lightcraft_engine::prep::Scope),
+    Photos(lightcraft_engine::prep::Scope, usize),
 }
 
 impl Prepare {
     /// For `ahead` photos ahead (the mode's count, 0 for the photo on screen only) of `scope`.
     pub(crate) fn of(ahead: usize, scope: lightcraft_engine::prep::Scope) -> Prepare {
-        if ahead == 0 || scope == lightcraft_engine::prep::Scope::OnScreen { Prepare::Nothing } else { Prepare::Photos(scope) }
+        if ahead == 0 || scope == lightcraft_engine::prep::Scope::OnScreen { Prepare::Nothing } else { Prepare::Photos(scope, ahead.min(AHEAD)) }
     }
 }
 
@@ -77,8 +77,10 @@ impl LookAhead {
     /// stand-ins are cheap: as many as [`AHEAD`] whatever the mode's count, which is for the full
     /// renders made ahead.)
     fn targets(&self, app: &LightcraftApp, ids: &[PhotoId], i: usize, prepare: Prepare) -> Vec<PhotoId> {
-        let Prepare::Photos(scope) = prepare else { return Vec::new() };
-        let mut targets = self.targets_n(ids, i, AHEAD, BEHIND);
+        let Prepare::Photos(scope, count) = prepare else { return Vec::new() };
+        // On a tablet even a stand-in may mean a serialized SAF or network read.
+        let ahead = if app.ui.touch_ui { count } else { AHEAD };
+        let mut targets = self.targets_n(ids, i, ahead, BEHIND);
         if scope == lightcraft_engine::prep::Scope::Marked {
             targets.retain(|t| lightcraft_engine::prep::marked(&app.session, *t));
         }

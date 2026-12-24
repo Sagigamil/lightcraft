@@ -109,15 +109,18 @@ impl QuickJob {
                 self.embedded_cache.as_ref().and_then(|(cache, k, _)| if self.embedded_on_disk { cache.get(*k) } else { cache.get_memory(*k) });
             let image = match kept {
                 Some(img) => Some(Arc::unwrap_or_clone(img)),
-                None if cache_only() => {
-                    // what Build Previews kept at a larger size, shrunk
-                    let larger = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept_larger(cache, *edge));
-                    if let Some(image) = larger {
-                        return done(rendered(image), Some(QuickSource::Cached));
-                    }
-                    None
-                }
                 None => {
+                    if let Some(((only, _), (cache, _, generation))) = self.cache_only.as_ref().zip(self.embedded_cache.as_ref()) {
+                        if let Some(image) = only.kept_larger(cache, *generation, *edge, false) {
+                            return done(rendered(image), Some(QuickSource::Cached));
+                        }
+                        if let Some(image) = only.kept_larger(cache, *generation, *edge, true) {
+                            return done(rendered(image), Some(QuickSource::Embedded));
+                        }
+                    }
+                    if cache_only() {
+                        return done(Err(super::render::ONLINE_ONLY.into()), None);
+                    }
                     let image = loader(path, *edge);
                     // written for the generation the job was made in: a cache cleared meanwhile stays clear
                     if let (Some(image), Some((cache, k, generation))) = (&image, &self.embedded_cache) {

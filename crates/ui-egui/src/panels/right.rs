@@ -37,6 +37,87 @@ fn scroll_salt(panel: RightPanel) -> (&'static str, RightPanel) {
     ("right-scroll", panel)
 }
 
+/// A touch keeps its target even while different rows scroll under its origin.
+/// Slider touches arrive before egui's input pass. Ordinary presses reach us in
+/// the pass itself. Both feed the same per-panel motion, once per frame.
+#[derive(Clone, Copy, Default)]
+struct TouchScroll {
+    last: Option<egui::Pos2>,
+    last_time: f64,
+    delta: f32,
+    velocity: f32,
+    coasting: bool,
+}
+
+fn scroll_id(panel: RightPanel) -> egui::Id {
+    egui::Id::unique(("right-touch-scroll", panel))
+}
+
+impl TouchScroll {
+    fn push(&mut self, dy: f32, now: f64, end: bool) {
+        let elapsed = (now - self.last_time) as f32;
+        self.delta += dy;
+        if dy != 0.0 && elapsed > 0.0 {
+            let speed = (dy / elapsed).clamp(-2400.0, 2400.0);
+            self.velocity = (self.velocity + speed) * 0.5;
+        }
+        if dy != 0.0 {
+            self.last_time = now;
+        }
+        self.coasting = end && now - self.last_time < 0.09 && self.velocity.abs() > 160.0;
+    }
+}
+
+pub(crate) fn begin_scroll_touch(ctx: &egui::Context, now: f64) {
+    ctx.data_mut(|d| d.insert_temp(scroll_id(RightPanel::Edit), TouchScroll { last_time: now, ..Default::default() }));
+}
+
+/// A slider has already taken the touch out of egui's pointer stream.
+pub(crate) fn scroll_touch(ctx: &egui::Context, dy: f32, now: f64, end: bool) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<TouchScroll>(scroll_id(RightPanel::Edit)).push(dy, now, end));
+}
+
+fn touch_scroll(app: &LightcraftApp, ui: &mut egui::Ui) {
+    let visible = ui.clip_rect();
+    register(ui, "region:right-scroll", visible);
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    let key = scroll_id(app.ui.right);
+    let mut motion = ui.data(|d| d.get_temp::<TouchScroll>(key)).unwrap_or_default();
+    let (now, dt, pressed, down, origin, pos) = ui.input(|i| {
+        (i.time, i.stable_dt.min(0.05), i.pointer.any_pressed(), i.pointer.any_down(), i.pointer.press_origin(), i.pointer.interact_pos())
+    });
+    if pressed {
+        let start = origin.filter(|at| visible.contains(*at) && !app.over_drag_control(*at));
+        motion = TouchScroll { last: start, last_time: now, ..Default::default() };
+    }
+    if let Some(last) = motion.last {
+        let pos = pos.unwrap_or(last);
+        let end = !down;
+        if end || origin.is_some_and(|at| (at.y - pos.y).abs() > 8.0) || motion.velocity != 0.0 {
+            motion.push(pos.y - last.y, now, end);
+            motion.last = (!end).then_some(pos);
+        }
+    }
+    if motion.coasting {
+        if app.ui.settings.reduce_motion == Some(true) || app.touch_down || now - motion.last_time > 0.12 {
+            motion.coasting = false;
+        } else {
+            motion.delta += motion.velocity * dt;
+            motion.velocity *= (-8.0 * dt).exp();
+            motion.coasting = motion.velocity.abs() > 30.0;
+            motion.last_time = now;
+            ui.ctx().request_repaint();
+        }
+    }
+    if motion.delta != 0.0 {
+        ui.scroll_with_delta_animation(vec2(0.0, motion.delta), egui::style::ScrollAnimation::none());
+        motion.delta = 0.0;
+    }
+    ui.data_mut(|d| d.insert_temp(key, motion));
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let panel_rect = ui.max_rect();
@@ -106,10 +187,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // A finger on a slider's thumb (or the curve) is that control's drag: egui's
             // drag-to-scroll took it first, so a slider could be tapped but never dragged. The
             // panel scrolls by the finger itself below, from presses that begin off the controls.
-            area = area.scroll_source(egui::scroll_area::ScrollSource {
-                drag: egui::scroll_area::DragScroll::Never,
-                ..Default::default()
-            });
+            area = area.scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() });
         }
         if let Some(offset) = held {
             area = area.vertical_scroll_offset(offset);
@@ -131,24 +209,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         let scrolled = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            // The panel follows the finger itself, from a press that began off its controls (a
-            // header, a label, empty space): on a slider's thumb or the curve that finger is the
-            // control's drag, and must not move the panel as well.
             if touch {
-                let (down, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.press_origin()));
-                let visible = ui.clip_rect();
-                if down
-                    && let Some(at) = origin.filter(|at| visible.contains(*at))
-                    && !app.over_control(at)
-                    // a short drag is a tap on the panel, not a scroll: only a finger that has
-                    // really travelled moves it
-                    && ui.input(|i| i.pointer.interact_pos().is_some_and(|now| at.distance(now) > 10.0))
-                {
-                    let delta = ui.input(|i| i.pointer.delta());
-                    if delta != egui::Vec2::ZERO {
-                        ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
-                    }
-                }
+                touch_scroll(app, ui);
             }
             match app.ui.right {
                 RightPanel::Edit => super::edit::show(app, ui, id),

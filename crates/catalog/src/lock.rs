@@ -130,6 +130,8 @@ pub struct LibraryLock {
     note: Option<Vec<u8>>,
     /// Not held because `catalog.lock` is a link, a folder or anything else that isn't a regular file.
     refused_entry: bool,
+    /// Why the lock isn't held, as the system said (the open or lock error), when it isn't.
+    why: Option<String>,
 }
 
 impl LibraryLock {
@@ -140,7 +142,7 @@ impl LibraryLock {
             log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
             // what is at the name now, not the error's kind, which a file system can give for other reasons too
             let refused_entry = std::fs::symlink_metadata(dir.join(LOCK)).is_ok_and(|m| !m.file_type().is_file());
-            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, refused_entry }
+            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, refused_entry, why: Some(why.to_string()) }
         };
         // never through a link at the name, which would create or lock a file elsewhere (issue #2552)
         let file = match crate::safe_file::open_or_create_regular(&dir.join(LOCK), OpenOptions::new().read(true).write(true)) {
@@ -168,7 +170,7 @@ impl LibraryLock {
                 None
             }
         });
-        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, refused_entry: false })
+        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, refused_entry: false, why: None })
     }
 
     /// The OS lock is held (`false`: opened unprotected, because the file system can't lock or
@@ -181,6 +183,13 @@ impl LibraryLock {
     /// (issue #2552), rather than because the file system can't lock: removing it fixes it.
     pub fn refused_entry(&self) -> bool {
         self.refused_entry
+    }
+
+    /// Why the lock isn't held, as the system said it (the `catalog.lock` open or lock error), when
+    /// it isn't: the warning says it, so a library that refuses its lock on a device can be told
+    /// apart from one on a share that has no locks at all.
+    pub fn unlocked_reason(&self) -> Option<&str> {
+        self.why.as_deref()
     }
 
     pub fn dir(&self) -> &Path {

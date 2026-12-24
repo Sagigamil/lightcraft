@@ -631,6 +631,12 @@ pub(crate) fn is_mask_group(id: &str) -> bool {
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put
 /// the focus on an arena root rather than the slider's own id, so adopt the root the focus is on.
+fn paint_mask_thumb(ui: &egui::Ui, record: &craft::ui::runtime::inspect::Recorded, owner: egui::Id, enabled: bool) {
+    if let Some(hit) = record.hits.iter().find(|h| h.owner == owner && h.part.is_some_and(|p| p.key == craft::ui::value_drag::Slider::THUMB)) {
+        crate::widgets::paint_slider_thumb(ui, hit.bounds, enabled);
+    }
+}
+
 fn note_focused_slider(ctx: &egui::Context, slider: egui::Id) {
     if let Some(focused) = craft::ui::runtime::focus::focused_rec(ctx)
         && focused.stop.id == slider
@@ -779,6 +785,9 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
                 response.interact_rect = rect.intersect(ui.clip_rect());
                 response
             });
+            if prefixes[0] == "slider" {
+                paint_mask_thumb(ui, &record, element.id, enabled);
+            }
             if prefixes[0] == "slider"
                 && let Some(focus) = focused.as_ref().filter(|focus| focus.stop.id == element.id && !focus.stop.text)
             {
@@ -1125,12 +1134,17 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Tokens::role(ui, TypeRole::Body),
         if enabled { t.text_label } else { t.text_disabled },
     );
-    let out = Slider::new(Bind::bound(&mut value).reset(spec.default), spec.min..=spec.max)
-        .id(id)
-        .label(crate::i18n::tr("Opacity"))
-        .step(spec.step)
-        .enabled(real && enabled)
-        .show_at(ui, track_rect);
+    let (out, recorded) = craft::ui::runtime::inspect::record(ui, id.with("thumb-record"), |ui| {
+        Slider::new(Bind::bound(&mut value).reset(spec.default), spec.min..=spec.max)
+            .id(id)
+            .label(crate::i18n::tr("Opacity"))
+            .step(spec.step)
+            .enabled(real && enabled)
+            .show_at(ui, track_rect)
+    });
+    if let Some(record) = recorded {
+        paint_mask_thumb(ui, &record, out.response.id, real && enabled);
+    }
     note_focused_slider(ui.ctx(), out.response.id);
     let field = NumberField::new(
         crate::i18n::tr_format!("{name} value", name = crate::i18n::tr("Opacity")),
@@ -1273,12 +1287,17 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             Tokens::role(ui, TypeRole::Body),
             if enabled { t.text_label } else { t.text_disabled },
         );
-        let track = Slider::new(Bind::given(value).reset(spec.default), spec.min..=spec.max)
-            .id(id)
-            .label(caption)
-            .step(spec.step)
-            .enabled(enabled)
-            .show_at(ui, track_rect);
+        let (track, recorded) = craft::ui::runtime::inspect::record(ui, id.with("thumb-record"), |ui| {
+            Slider::new(Bind::given(value).reset(spec.default), spec.min..=spec.max)
+                .id(id)
+                .label(caption)
+                .step(spec.step)
+                .enabled(enabled)
+                .show_at(ui, track_rect)
+        });
+        if let Some(record) = recorded {
+            paint_mask_thumb(ui, &record, track.response.id, enabled);
+        }
         note_focused_slider(ui.ctx(), track.response.id);
         let number_spec = *spec;
         let field = NumberField::new(crate::i18n::tr_format!("{name} value", name = caption), Bind::given(Some(value)).reset(Some(spec.default)))
@@ -2076,12 +2095,17 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             if enabled { t.text_label } else { t.text_disabled },
         );
         let mut value = current;
-        let track = Slider::new(Bind::bound(&mut value).reset(spec.default), spec.min..=spec.max)
-            .id(id)
-            .label(caption)
-            .step(spec.step)
-            .enabled(enabled)
-            .show_at(ui, track_rect);
+        let (track, recorded) = craft::ui::runtime::inspect::record(ui, id.with("thumb-record"), |ui| {
+            Slider::new(Bind::bound(&mut value).reset(spec.default), spec.min..=spec.max)
+                .id(id)
+                .label(caption)
+                .step(spec.step)
+                .enabled(enabled)
+                .show_at(ui, track_rect)
+        });
+        if let Some(record) = recorded {
+            paint_mask_thumb(ui, &record, track.response.id, enabled);
+        }
         note_focused_slider(ui.ctx(), track.response.id);
         let number_spec = *spec;
         let field = NumberField::new(crate::i18n::tr_format!("{name} value", name = caption), Bind::given(Some(current)).reset(Some(spec.default)))

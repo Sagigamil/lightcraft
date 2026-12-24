@@ -1160,7 +1160,7 @@ fn cell_interaction(
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.clicked() && !crate::widgets::press_moved(ui.ctx()) {
+        if resp.clicked() && !crate::widgets::press_moved(ui.ctx()) && !app.multi_touch {
             let has = photo.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k));
             let key = if has { "removeKeywords" } else { "addKeywords" };
             let _ = app.run("photo.setMeta", json!({"ids": [id.0], key: [k]}));
@@ -1169,7 +1169,8 @@ fn cell_interaction(
     }
     // A scroll that starts on a photo is not a click on it: where the finger travelled says so on
     // release (a touch drag is not a click, whatever the framework's mouse-sized slop allows).
-    if resp.clicked() && !crate::widgets::press_moved(ui.ctx()) {
+    // A two-finger tap is its menu's, not this cell's: it must not open the photo.
+    if resp.clicked() && !crate::widgets::press_moved(ui.ctx()) && !app.multi_touch {
         let m = ui.input(|i| i.modifiers);
         let mode = if m.shift {
             "range"

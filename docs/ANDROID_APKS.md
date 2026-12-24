@@ -21,6 +21,10 @@ $env:QNN_SDK_ROOT = '...\qairt\2.50.0.260828'   # SAM3 and MobileSAM only
 
 `-Edition Lite` needs neither `QNN_SDK_ROOT` nor any model artifact.
 
+Use `-OutDir <directory>` to keep a local APK separate from the LAN updater's
+`dist` directory. For MobileSAM, `-SkipNative` reuses the existing runner and
+QNN libraries for that ABI. Rust and the APK are still rebuilt.
+
 ## What is in the repository, and what is not
 
 The source of all three engines is committed. The large/licensed inputs are **never** committed

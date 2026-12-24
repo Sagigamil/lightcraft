@@ -57,7 +57,7 @@ impl LightcraftApp {
     }
 
     /// The navigation/document/modal/panel state that decides what an automation id means.
-    fn gesture_frame(&self) -> GestureFrame {
+    pub(super) fn gesture_frame(&self) -> GestureFrame {
         GestureFrame {
             view: self.ui.view,
             active: self.session.active(),

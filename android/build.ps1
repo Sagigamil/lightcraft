@@ -9,7 +9,9 @@ param(
     [switch]$SkipNative,
     # Build a test APK with the loopback control channel on (see docs/android-gui-testing.md).
     # The deliverable is named -test and never replaces the APK we hand over.
-    [switch]$Control
+    [switch]$Control,
+    # Keep a local verification build separate from the APK served by the LAN updater.
+    [string]$OutDir
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
@@ -33,7 +35,7 @@ $oldTargetDir = $env:CARGO_TARGET_DIR
 [Environment]::SetEnvironmentVariable($cxxKey, (Join-Path $bin ($target + '29-clang++.cmd')), 'Process')
 [Environment]::SetEnvironmentVariable($arKey, (Join-Path $bin 'llvm-ar.exe'), 'Process')
 $profile = $Configuration.ToLower()
-$dist = Join-Path $PSScriptRoot 'dist'
+$dist = if ($OutDir) { $OutDir } else { Join-Path $PSScriptRoot 'dist' }
 New-Item -ItemType Directory -Force $dist | Out-Null
 
 # Native tools (cargo, llvm-strip, gradlew) write warnings to stderr. PowerShell 5.1
@@ -98,10 +100,11 @@ function Build-Edition([string]$edition) {
         # the app's native library directory (Android forbids dlopen from app data), so they
         # are jniLibs; useLegacyPackaging extracts them at install time.
         $script:QnnSdk = $env:QNN_SDK_ROOT
-        if (-not $script:QnnSdk -and -not $SkipNative) {
+        $reuseMobileSam = $edition -eq 'mobilesam' -and $SkipNative
+        if (-not $script:QnnSdk -and -not $reuseMobileSam) {
             throw "Set QNN_SDK_ROOT to the QAIRT/QNN SDK (for example ...\qairt\2.50.0.260828) to build the AI editions."
         }
-        $libs = Join-Path $script:QnnSdk 'lib/aarch64-android'
+        if (-not $reuseMobileSam) { $libs = Join-Path $script:QnnSdk 'lib/aarch64-android' }
         $legacyToolchain = Join-Path $ndk 'build/cmake/android.toolchain.cmake'
         $assets = Join-Path $PSScriptRoot "app/src/$edition/assets"
         $qnnAssets = Join-Path $assets 'qnn'
@@ -155,7 +158,10 @@ function Build-Edition([string]$edition) {
         }
 
         if ($edition -eq 'mobilesam') {
-            if ($SkipNative) {
+            if ($reuseMobileSam) {
+                foreach ($lib in @('libmobilesam.so','libQnnHtp.so','libQnnHtpV81Stub.so','libQnnCpu.so','libQnnHtpV81Skel.so')) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $dest $lib) -PathType Leaf)) { throw "Missing MobileSAM library: $lib" }
+                }
                 Write-Output '=== Reusing the built MobileSAM runner and QNN runtime libraries ==='
             } else {
                 Write-Output '=== Building the MobileSAM runner ==='

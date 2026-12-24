@@ -67,7 +67,6 @@ impl crate::Session {
         p
     }
 
-
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
     fn smart_wb_key(&self, p: &Photo) -> u64 {
@@ -253,13 +252,18 @@ impl crate::Session {
         let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(thumb_key), view: None };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
         // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
-        // asked where the job runs, whatever source the job holds. What Build Previews kept, the largest size, may
-        // answer a smaller one
+        // asked where the job runs, whatever source the job holds. Cached grid or build thumbnails
+        // can serve the filmstrip without a fresh read even when the provider is reachable.
         let cache_only = thumb_bucket.map(|b| {
             let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
             super::render::CacheOnly {
                 check: self.media.online_only,
-                larger: (b < largest).then(|| Self::with_smart_wb(thumb_key(largest), smart_wb)),
+                larger: (b < largest).then(|| {
+                    super::render::LargerThumbs(std::array::from_fn(|i| {
+                        let size = THUMB_SIZES[i + 1];
+                        (size > b).then(|| Self::with_smart_wb(thumb_key(size), smart_wb))
+                    }))
+                }),
             }
         });
         Some(RenderJob {

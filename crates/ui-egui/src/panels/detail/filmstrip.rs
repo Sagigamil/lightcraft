@@ -163,7 +163,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             let cr = cell(i);
             // the cells begin under the grip's lowest points, which stay the grip's
             let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
-            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
+            // On a tablet the strip owns a drag starting on a photo, just like the grid.
+            let sense = if app.ui.touch_ui { Sense::click() } else { Sense::click_and_drag() };
+            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), sense);
             let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
@@ -249,7 +251,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                 };
                 badge = crate::thumb::overlay(app, ui, &overlay);
             }
-            if resp.clicked() {
+            if resp.clicked() && !app.multi_touch && !(app.ui.touch_ui && crate::widgets::press_moved(ui.ctx())) {
                 let m = ui.input(|i| i.modifiers);
                 let compare = app.ui.view == crate::state::ViewMode::Compare;
                 let r = if compare && !m.command && !m.shift {

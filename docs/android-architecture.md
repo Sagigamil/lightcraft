@@ -38,6 +38,18 @@ cache and leases protecting active reads. Catalog, thumbnails, settings, history
 and custom presets are internal. Provider errors must remain visible and offer
 reauthorization. A missing file never deletes edits.
 
+Open Folder adds to the active regular album, or to the library when no regular
+album is open. An album's Import command always targets that album. Refresh
+rescans its saved folder grants, including files already in the catalog, and
+adds each photo to the album at most once. If an older album has no saved
+folder list, Refresh uses its SAF document trees or asks for a folder.
+Refresh never removes missing photos or their edits.
+
+New tablet settings keep whole-album preparation off and look ahead two photos
+when browsing and one when developing. Settings → Performance can enable
+whole-album preparation. The filmstrip can reuse a larger thumbnail of the
+same edit when the provider is unavailable.
+
 Exports render with the shared engine on workers to private staging, then write
 through a selected document/tree. Original photos must never be overwritten by
 default. Destination errors do not count as successful exports. Sharing grants a

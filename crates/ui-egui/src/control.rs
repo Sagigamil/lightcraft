@@ -186,6 +186,10 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "pollsMs": app.perf.polls_ms,
         "pumpsMs": app.perf.pumps_ms,
         "touchDown": app.touch_down,
+        // a two-finger gesture owns its clicks (see LightcraftApp::multi_touch)
+        "multiTouch": app.multi_touch,
+        // each background pump of the last logic pass, in ms: which one is slowing a device down
+        "pumps": app.perf.pumps.iter().map(|(name, ms)| json!({"name": name, "ms": ms})).collect::<Vec<_>>(),
 
     });
     json!({
@@ -215,6 +219,10 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         })),
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
+        // what the host saw of its own input (the Android host's touches and gestures)
+        "hostDiag": app.host_diag,
+        // an SDK menu (a photo's, an album's context menu, a submenu) is open somewhere
+        "menuOpen": craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Any),
         "copied": app.copied,
         "clipboardPhoto": app.clipboard_photo,
         "notices": app.notices.iter().map(|n| &n.text).collect::<Vec<_>>(),
@@ -292,6 +300,8 @@ fn key_from(name: &str) -> Option<egui::Key> {
 pub(crate) const MAX_CLICKS: u64 = 16;
 /// Most pointer-move steps one `ui.drag`/`ui.dragWidget` request may inject.
 pub(crate) const MAX_DRAG_STEPS: u64 = 1000;
+/// Most fingers one `ui.touch` request may put on the glass.
+pub(crate) const MAX_FINGERS: usize = 10;
 
 /// What a widget gesture's synthetic events were aimed at when they were resolved. Delivery
 /// rechecks this against the latest completed layout before the first event and again before every
@@ -592,8 +602,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             ctx.request_repaint();
             ok(Value::Null)
         }
-        "ui.clickWidget" | "ui.dragWidget" | "ui.hoverWidget" | "ui.move" | "ui.click" | "ui.drag" | "ui.pointer" | "ui.key" | "ui.text"
-        | "ui.clipboard" | "ui.scroll" => {
+        "ui.clickWidget" | "ui.dragWidget" | "ui.hoverWidget" | "ui.move" | "ui.click" | "ui.drag" | "ui.pointer" | "ui.touch" | "ui.key"
+        | "ui.text" | "ui.clipboard" | "ui.scroll" => {
             // Geometry and input events are resolved only after a fresh completed layout; the
             // reply waits until the UI has consumed the last event (plan §4.5).
             Outcome::Gesture { method: req.method.clone(), params: req.params.clone() }
@@ -1124,6 +1134,71 @@ pub(crate) fn gesture_events_at(
             }
             ctx.request_repaint();
             Ok(GestureOutcome::done(json!({"events": events.len()})))
+        }
+        "ui.touch" => {
+            let Some(points) = p.get("points").and_then(Value::as_array) else {
+                return Err("ui.touch: `points` must be an array of [x, y] pairs".into());
+            };
+            if points.is_empty() || points.len() > MAX_FINGERS {
+                return Err(format!("ui.touch: give 1 to {MAX_FINGERS} fingers"));
+            }
+            let fingers: Vec<egui::Pos2> = points
+                .iter()
+                .map(|v| {
+                    let xy = v.as_array().ok_or("ui.touch: each point is [x, y]")?;
+                    match (xy.first().and_then(Value::as_f64), xy.get(1).and_then(Value::as_f64)) {
+                        (Some(x), Some(y)) => Ok(egui::pos2(x as f32, y as f32)),
+                        _ => Err("ui.touch: each point is [x, y]"),
+                    }
+                })
+                .collect::<Result<_, _>>()?;
+            // `tap` by default (the whole gesture in one delivery); `down` and `up` hold the fingers
+            // across frames, as a hand does.
+            let phase = s("phase").unwrap_or("tap");
+            let (down, up) = match phase {
+                "tap" => (true, true),
+                "down" => (true, false),
+                "up" => (false, true),
+                other => return Err(format!("ui.touch: `phase` is tap, down or up, not {other:?}")),
+            };
+            let at = |i: usize, phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(i as u64),
+                phase,
+                pos: fingers[i],
+                force: None,
+            };
+            // A finger is reported as a touch and, as winit reports a touch screen, the first one
+            // is also the pointer: that pairing is what the panels' click handlers act on.
+            if down {
+                for i in 0..fingers.len() {
+                    if i == 0 {
+                        app.synthetic_touches.push(egui::Event::PointerMoved(fingers[0]));
+                        app.synthetic_touches.push(egui::Event::PointerButton {
+                            pos: fingers[0],
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    app.synthetic_touches.push(at(i, egui::TouchPhase::Start));
+                }
+            }
+            if up {
+                for i in 0..fingers.len() {
+                    app.synthetic_touches.push(at(i, egui::TouchPhase::End));
+                    if i == 0 {
+                        app.synthetic_touches.push(egui::Event::PointerButton {
+                            pos: fingers[0],
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+            }
+            ctx.request_repaint();
+            Ok(GestureOutcome::done(json!({"fingers": fingers.len(), "phase": phase})))
         }
         "ui.key" => {
             let Some(k) = s("key").and_then(key_from) else { return Err("unknown or missing `key`".into()) };

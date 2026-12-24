@@ -1,5 +1,4 @@
 use super::clock::{AppClock, monotonic_ms};
-use serde_json::json;
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
@@ -10,25 +9,28 @@ use super::{
     lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
+use serde_json::json;
 
 mod completion;
 mod control;
 mod cull_toast;
 mod frame;
 mod input;
+mod panel_touch;
 mod paste;
+pub use panel_touch::PanelTouch;
 mod prefs;
 mod screenshot;
 mod shell;
 
 pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
-pub(crate) use shell::{RUNS_BODY, RUNS_TITLE, RUNS_TOOLS};
-#[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 pub(crate) use shell::role_size;
+#[cfg(test)]
+pub(crate) use shell::{RUNS_BODY, RUNS_TITLE, RUNS_TOOLS};
 
 /// How long the Sky fallback notice stays up, in seconds.
 const LEGACY_SKY_NOTICE_SECONDS: f64 = 6.0;
@@ -64,6 +66,15 @@ pub enum TouchDrag {
     Start,
     Move,
     End,
+    Tap,
+    Cancel,
+}
+
+/// Whether a registered control's name is one that drags with the finger, so a panel must leave a
+/// press on it alone ([`LightcraftApp::over_drag_control`]): a develop slider and its knob, the tone
+/// curve (and its channel tabs), a colour wheel and its eye, the histogram.
+fn is_drag_control(name: &str) -> bool {
+    ["slider:", "sliderThumb:", "curve", "wheel", "histogram"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 impl LightcraftApp {
@@ -80,9 +91,16 @@ impl LightcraftApp {
     /// drag that begins there belongs to the control, not to a panel's scroll: a touch drag over a
     /// slider must move it, which it could not while the panel's scroll area took the drag first.
     pub fn over_control(&self, at: egui::Pos2) -> bool {
-        self.widgets
-            .iter()
-            .any(|(name, rect)| !(name.starts_with("panel:") || name.starts_with("region:")) && rect.contains(at))
+        self.widgets.iter().any(|(name, rect)| !(name.starts_with("panel:") || name.starts_with("region:")) && rect.contains(at))
+    }
+
+    /// Whether a control whose own drag follows the finger is under `at`: a develop slider's track
+    /// or knob, the tone curve, a colour wheel, the histogram. A panel under a press there leaves it
+    /// to the control. Every other control — a label, a value, a section header, a button, a
+    /// dropdown — takes a tap, not a drag, so a panel still follows a finger that lands on one
+    /// (before, only the thin gaps between rows scrolled the Edit panel, which is hard to hit).
+    pub fn over_drag_control(&self, at: egui::Pos2) -> bool {
+        self.widgets.iter().any(|(name, rect)| rect.contains(at) && is_drag_control(name))
     }
 
     /// Where a widget was drawn in the last completed pass (the registry the control channel reports).
@@ -107,53 +125,45 @@ impl LightcraftApp {
 
     /// Put a develop slider back to its default, as a double tap on its knob does (one undo step).
     pub fn reset_slider(&mut self, id: &str) {
-        let Some(spec) = lightcraft_develop::controls::find(id) else { return };
+        let Some(spec) = crate::panels::edit::panel_spec(id) else { return };
+        let (control, value) = crate::panels::edit::panel_engine(id, spec.default);
         let _ = self.run("develop.beginInteraction", json!({ "label": spec.label }));
-        let _ = self.run("develop.set", json!({ "control": id, "value": spec.default }));
+        let _ = self.run("develop.set", json!({ "control": control, "value": value }));
         let _ = self.run("develop.endInteraction", json!({}));
     }
 
-    /// A finger on a develop slider: `drag` says whether it began at `at`, is moving there now, or
-    /// ended. The value follows the finger as a click there sets it, one undo step for the gesture. The
-    /// framework's slider reads touches itself and took the release at the end of the track, so the host
-    /// withholds the finger's touches from it (see the Android host) and adds the value here instead.
+    /// The value on the panel's own scale, including relative white balance.
     pub fn slider_value(&self, id: &str) -> Option<f64> {
         let photo = self.session.active()?;
         let d = self.session.develop_of(photo)?;
-        lightcraft_develop::controls::get(&d, id)
+        crate::panels::edit::panel_value(&d, id)
     }
 
     pub fn touch_slider(&mut self, id: &str, rect: egui::Rect, at: egui::Pos2, drag: TouchDrag, anchor: Option<(f32, f64)>) {
-        let Some(spec) = lightcraft_develop::controls::find(id) else { return };
-        match drag {
-            TouchDrag::Start => {
-                let _ = self.run("develop.beginInteraction", json!({ "label": spec.label }));
-                self.ui.dragging_control = Some(id.to_string());
-            }
-            TouchDrag::Move | TouchDrag::End => {}
+        let Some(spec) = panels::edit::panel_spec(id) else { return };
+        let start = matches!(drag, TouchDrag::Start | TouchDrag::Tap);
+        if !start && self.ui.dragging_control.as_deref() != Some(id) {
+            return;
         }
-        // the thumb's half width, as the track's ends are drawn
-        let half = 5.0_f32.min(rect.width() * 0.5);
-        let left = rect.left() + half;
-        let span = (rect.width() - 2.0 * half).max(1.0);
-        // A finger that took the knob moves the value by its travel (so a tap on the knob leaves it
-        // as it is); a finger on the track jumps to where it is, as a click there does.
-        let value = match anchor {
-            Some((from, base)) => {
-                // the value the knob had when the finger took it, moved by the finger's travel
-                let range = spec.max - spec.min;
-                base + f64::from((at.x - from) / span) * range
-            }
-            None => {
-                let fraction = f64::from(((at.x - left) / span).clamp(0.0, 1.0));
-                spec.value_at_on(fraction, self.ui.settings.temp_scale)
-            }
+        let stale = !start && !self.ui.dragging_interaction.as_ref().is_some_and(|owner| owner.is_live(&self.session));
+        // The registry already describes the span between the two end thumb centres.
+        // A thumb drag moves in track coordinates, also on non-linear Kelvin scales.
+        let span = rect.width().max(1.0);
+        let scale = self.ui.settings.temp_scale;
+        let fraction = match anchor {
+            Some((from, base)) => spec.position_on(base, scale) + f64::from((at.x - from) / span),
+            None => f64::from((at.x - rect.left()) / span),
         };
-        let _ = self.run("develop.set", json!({ "control": id, "value": value }));
-        if drag == TouchDrag::End {
-            let _ = self.run("develop.endInteraction", json!({}));
-            self.ui.dragging_control = None;
-        }
+        let out = widgets::SliderOut {
+            value: Some(spec.value_at_on(fraction, scale)),
+            drag_started: start,
+            drag_stopped: matches!(drag, TouchDrag::End | TouchDrag::Tap),
+            cancelled: stale || drag == TouchDrag::Cancel,
+        };
+        panels::edit::apply_slider_out(self, spec, out, |app, value| {
+            let (control, value) = panels::edit::panel_engine(id, value);
+            app.run("develop.set", json!({ "control": control, "value": value }))
+        });
     }
 
     /// Installs the framework runtime before this context's first pass and supplies the shell's
@@ -204,6 +214,9 @@ impl LightcraftApp {
             recording_shortcut: None,
             text_focus: false,
             touch_down: false,
+            multi_touch: false,
+            synthetic_touches: Vec::new(),
+            host_diag: Vec::new(),
             double_tap: None,
             typing_until: 0.0,
             headless_host: false,

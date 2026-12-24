@@ -362,6 +362,12 @@ pub enum PickedAspect {
     Builtin(String),
 }
 
+/// A host-managed folder picker may target the library or a specific album.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderImport {
+    pub album: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -690,7 +696,7 @@ pub struct UiState {
     /// An album's Add Photos from Folder… asks the host to pick a folder (Android's system
     /// picker); the host takes it and imports the folder into this album.
     #[serde(skip)]
-    pub request_folder_import: Option<u64>,
+    pub request_folder_import: Option<FolderImport>,
     /// Sync this album now (or resume its per-album pause). Hosts with `Services::host_sync` take
     /// it and start their background job; on the desktop the UI runs `destination.sync` itself.
     #[serde(skip)]

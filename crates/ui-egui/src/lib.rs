@@ -96,7 +96,7 @@ pub use widgets::rating;
 pub use widgets::text_field;
 
 mod app;
-pub use app::TouchDrag;
+pub use app::{PanelTouch, TouchDrag};
 mod auto_settings;
 mod caches;
 mod clock;
@@ -124,7 +124,7 @@ const ERROR_TOAST_SECONDS: f64 = 6.0;
 /// The `path` of a display profile read from the screen rather than chosen as a file.
 pub const SCREEN_PROFILE: &str = "screen";
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Perf {
     /// Layout of the last frame ([`LightcraftApp::ui`], including commands run from widgets).
     pub frame_ms: f64,
@@ -144,6 +144,9 @@ pub struct Perf {
     pub prep_ms: f64,
     pub polls_ms: f64,
     pub pumps_ms: f64,
+    /// The background pumps one by one, as `(name, ms)` of the last logic pass: a tablet whose
+    /// frames crawl shows which of them is the one doing it (`ui.inspect` → `diag.pumps`).
+    pub pumps: Vec<(&'static str, f64)>,
 }
 
 /// Why quitting stopped to ask first (`panels::notices`).
@@ -192,6 +195,10 @@ pub struct LightcraftApp {
     /// Background preparation and the pumps wait while it is, as they do for a mouse drag, so the
     /// finger's gesture gets a frame every 16 ms instead of sharing it with a preview being prepared.
     pub touch_down: bool,
+    /// More than one finger is on the glass, or was in the gesture that just ended (the host says
+    /// so): a finger's tap is not a click then, so a two-finger tap opens its menu without also
+    /// zooming the loupe or opening a photo from the grid.
+    pub multi_touch: bool,
     /// A finger's double tap, which a host that sees the raw touches recognises: two quick taps in
     /// about the same spot. The framework counts a mouse's clicks only 0.3 s apart, so a finger's
     /// second tap never reaches it; the panel under the tap takes this instead (the curve's point
@@ -314,6 +321,15 @@ pub struct LightcraftApp {
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
+    /// Fingers a control request's `ui.touch` puts on the glass, for a host whose own touch
+    /// bookkeeping runs before [`Self::raw_input_hook`] injects [`Self::synthetic`] (the Android
+    /// host): it moves them into the frame's events first, so a scripted two-finger tap reaches
+    /// the same code a real hand does.
+    pub synthetic_touches: Vec<egui::Event>,
+    /// What the host saw of its own input, newest last, for `ui.inspect` → `hostDiag`: the Android
+    /// host writes its touches and gestures here, so a device that ignores a swipe says why. The
+    /// host keeps it short (the last few lines).
+    pub host_diag: Vec<String>,
     /// The mouse's side buttons, Back / Forward (`Extra1` / `Extra2`), pressed in this host frame's
     /// input with no other mouse button down (presses made mid-drag are left out). These are the
     /// mouse's buttons, not the top bar's Back / Forward (`view.back`).

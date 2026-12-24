@@ -129,6 +129,8 @@ pub struct Services {
     /// The host runs album syncs as background jobs (Android) and takes
     /// [`crate::state::UiState::request_sync`]; without it, **Sync Now** runs the command synchronously.
     pub host_sync: bool,
+    /// A host that has additional commands can put them after Help in a full-width menu row.
+    pub host_menu: Option<crate::menubar::HostMenu>,
     /// Browser clipboard access can be denied. The host reports the outcome and offers a file via `write`.
     pub copy_file_paths: Option<CopyFilePaths>,
     pub write: Option<WriteFn>,
