@@ -2821,7 +2821,13 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
 
 /// The `photo.locate` command.
 fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    let Some(id) = app.session.active() else { return Err("no photo selected".into()) };
+    let id = p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or_else(|| app.session.active()).ok_or("no photo selected")?;
+    if p.get("path").is_none()
+        && let Some(pick) = app.services.locate_document.as_mut()
+    {
+        pick(id.0)?;
+        return Ok(Value::Null);
+    }
     let path = match p.get("path").and_then(Value::as_str) {
         Some(x) => Some(x.to_string()),
         None => {

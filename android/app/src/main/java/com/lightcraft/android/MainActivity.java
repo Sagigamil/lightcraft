@@ -29,7 +29,8 @@ import javax.crypto.spec.GCMParameterSpec;
 
 /** Only platform services live here. All editing and UI code lives in Rust. */
 public final class MainActivity extends NativeActivity {
-    private static final int OPEN = 101, DESTINATION = 102, SAVE = 103, ALBUM_DESTINATION = 104, PHOTOS = 105;
+    private static final int OPEN = 101, DESTINATION = 102, SAVE = 103, ALBUM_DESTINATION = 104, PHOTOS = 105, LOCATE = 106;
+    private volatile long locateId = -1;
     private static final String KEYSTORE = "AndroidKeyStore", UGREEN_KEY = "lightcraft-ugreen";
     private final ConcurrentLinkedQueue<JSONObject> events = new ConcurrentLinkedQueue<>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -148,6 +149,18 @@ public final class MainActivity extends NativeActivity {
         // A cancelled picker must not assign its album to a later request.
         long album = request == OPEN || request == PHOTOS ? openAlbum : -1;
         if (request == OPEN || request == PHOTOS) openAlbum = -1;
+        if (request == LOCATE) {
+            long id = locateId;
+            locateId = -1;
+            if (result == RESULT_OK && data != null && data.getData() != null && id >= 0) {
+                Uri document = data.getData();
+                worker.execute(() -> {
+                    try { events.add(selectedPhoto(document).put("kind", "relink").put("id", id)); }
+                    catch (Exception e) { event("error", "Could not reconnect original: " + e); }
+                });
+            }
+            return;
+        }
         if (request == PHOTOS) {
             if (result == RESULT_OK && data != null) importSelection(data, album);
             return;
@@ -638,6 +651,7 @@ public final class MainActivity extends NativeActivity {
                 }
                 // Check the LAN build server for a newer APK and hand it to the system installer.
                 case "update": Updater.start(this); r.put("value", true); break;
+                case "locate": locateId = q.getLong("id"); photoPicker(LOCATE, false); break;
                 case "photos": openAlbum = q.optLong("album", -1); photoPicker(PHOTOS, true); break;
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;
                 case "destination": picker(DESTINATION); break;

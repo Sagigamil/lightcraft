@@ -124,21 +124,30 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
-    let abs = std::path::absolute(path).map_err(|e| bad(C, e.to_string()))?;
-    if !abs.is_file() {
-        return Err(bad(C, format!("{path}: no such file")));
-    }
+    let document = path.starts_with("content://");
+    let abs = if document {
+        path.to_string()
+    } else {
+        let file = std::path::absolute(path).map_err(|e| bad(C, e.to_string()))?;
+        if !file.is_file() {
+            return Err(bad(C, format!("{path}: no such file")));
+        }
+        file.to_string_lossy().to_string()
+    };
     if !matches!(s.catalog.photo(id).map(|p| &p.source), Some(Source::File { .. })) {
         return Err(bad(C, "only photos from files can be relinked"));
     }
-    let abs = abs.to_string_lossy().to_string();
+    // SAF URIs cannot be checked with filesystem metadata. Require a successful
+    // host probe before changing the catalog, and reuse its decoded facts below.
+    let probe = s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop());
+    if document && !matches!(probe, Some(Ok(_))) {
+        return Err(bad(C, "the selected document is unreadable or unsupported"));
+    }
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
     let mut confirmed = false;
-    if s.media.file_probe.is_some()
-        && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
-    {
+    if let (Some(Ok(info)), Some(ph)) = (probe, s.catalog.photo(id)) {
         confirmed = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {

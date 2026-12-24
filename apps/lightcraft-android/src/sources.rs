@@ -119,6 +119,26 @@ mod tests {
     }
 
     #[test]
+    fn relink_document_preserves_identity_and_rejects_unreadable_replacements() {
+        let mut s = Session::new();
+        let image = lightcraft_raster::Rgba8::new(96, 64);
+        let bytes = encode_image(&image, &ExportOptions::default()).unwrap();
+        let old = "content://provider/document/old.jpg";
+        let new = "content://provider/document/new.jpg";
+        let reader = move |uri: &str| if uri == old || uri == new { Ok(bytes.clone()) } else { Err("offline".into()) };
+        configure(&mut s, Arc::new(reader), Names::default());
+        let opts = ImportOptions::default();
+        let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+        let now = job.now().to_owned();
+        let prepared = job.prepare_files(vec![old.into()], &AtomicBool::new(false));
+        let report = commit_prepared(&mut s, &opts, &now, prepared).unwrap();
+        let id = lightcraft_catalog::PhotoId(report.imported[0]);
+        s.execute("photo.relink", &json!({"id":id.0, "path":new})).unwrap();
+        assert!(s.execute("photo.relink", &json!({"id":id.0, "path":"content://provider/bad.jpg"})).is_err());
+        assert!(matches!(&s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path } if path == new));
+    }
+
+    #[test]
     fn refreshing_an_album_adds_existing_and_new_photos_once_and_persists() {
         let dir = std::env::temp_dir().join(format!("lightcraft-android-album-{}", std::process::id()));
         let mut s = Session::new().with_system_clock();
