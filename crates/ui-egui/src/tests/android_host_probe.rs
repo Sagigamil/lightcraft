@@ -38,10 +38,12 @@ fn tablet_import_uses_the_requested_album_and_never_the_export_picker() {
     use serde_json::json;
     let services = Services {
         host_folder_import: true,
-        pick_folder: Some(Box::new(|| panic!("export folder picker was used for import"))),
+        pick_export_folder: Some(Box::new(|| panic!("export folder picker was used for import"))),
         ..Default::default()
     };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), services);
+    assert!(app.run("app.openLibrary", json!({})).is_err());
+    assert!(app.run("app.newLibrary", json!({})).is_err());
     app.run("file.addFolder", json!({})).unwrap();
     assert_eq!(app.ui.request_folder_import.take(), Some(FolderImport { album: None }));
     let a = app.run("album.create", json!({"name":"Trip"})).unwrap()["id"].as_u64().unwrap();
