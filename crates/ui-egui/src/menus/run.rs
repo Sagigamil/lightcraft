@@ -173,12 +173,12 @@ fn parent_param(p: &Value) -> Option<u64> {
 }
 
 /// Use the album that opened the picker even if the user navigates while the host scans.
-fn request_host_folder(app: &mut LightcraftApp, params: &Value) {
+fn request_host_import(app: &mut LightcraftApp, params: &Value, individual: bool) {
     let album = params.get("album").and_then(Value::as_u64).or_else(|| match app.session.source {
         lightcraft_engine::LibrarySource::Album(id) if app.session.catalog.album(id).is_some_and(|a| !a.folder && !a.is_smart()) => Some(id.0),
         _ => None,
     });
-    app.ui.request_folder_import = Some(crate::state::FolderImport { album });
+    app.ui.request_folder_import = Some(crate::state::FolderImport { album, individual });
 }
 
 /// `file.addPhotos` / `file.addFolder` / `file.addFromDevice` `{album?}`: the review of the scan
@@ -2214,7 +2214,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 return Some(Err("finish Lightroom catalog import before adding photos".into()));
             }
             if app.services.host_folder_import && p.get("paths").is_none() {
-                request_host_folder(app, p);
+                request_host_import(app, p, true);
                 return Some(Ok(Value::Null));
             }
             let paths = match p.get("paths").and_then(Value::as_array) {
@@ -2352,7 +2352,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             // A host that picks folders itself (Android's SAF) asked to be told which album wanted
             // one: it opens its own picker and imports into it.
             if p.get("path").is_none() && app.services.host_folder_import {
-                request_host_folder(app, p);
+                request_host_import(app, p, false);
                 return Some(Ok(Value::Null));
             }
             let path = match p.get("path").and_then(Value::as_str) {

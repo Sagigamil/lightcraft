@@ -29,7 +29,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 /** Only platform services live here. All editing and UI code lives in Rust. */
 public final class MainActivity extends NativeActivity {
-    private static final int OPEN = 101, DESTINATION = 102, SAVE = 103, ALBUM_DESTINATION = 104;
+    private static final int OPEN = 101, DESTINATION = 102, SAVE = 103, ALBUM_DESTINATION = 104, PHOTOS = 105;
     private static final String KEYSTORE = "AndroidKeyStore", UGREEN_KEY = "lightcraft-ugreen";
     private final ConcurrentLinkedQueue<JSONObject> events = new ConcurrentLinkedQueue<>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -85,6 +85,50 @@ public final class MainActivity extends NativeActivity {
         try { events.add(new JSONObject().put("kind", kind).put("value", value)); }
         catch (org.json.JSONException ignored) { android.util.Log.e("LightCraft", "Could not queue event"); }
     }
+    private void photoPicker(int code, boolean multiple) {
+        runOnUiThread(() -> {
+            // RAW files often have an application/octet-stream MIME type. Validate the display name below.
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try { startActivityForResult(intent, code); }
+            catch (RuntimeException e) { openAlbum = -1; event("error", "Cannot open document picker: " + e); }
+        });
+    }
+    private JSONObject selectedPhoto(Uri uri) throws Exception {
+        String[] cols = {DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED};
+        try (Cursor c = getContentResolver().query(uri, cols, null, null, null)) {
+            if (c == null || !c.moveToFirst()) throw new IOException("Document is unavailable");
+            String name = c.getString(0);
+            if (name == null || !EXTENSIONS.contains(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT)))
+                throw new IOException("Unsupported photo: " + name);
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            return new JSONObject().put("uri", uri.toString()).put("name", name)
+                .put("size", c.getLong(1)).put("modified", c.getLong(2));
+        }
+    }
+    private void importSelection(Intent data, long album) {
+        LinkedHashSet<Uri> selected = new LinkedHashSet<>();
+        if (data.getData() != null) selected.add(data.getData());
+        android.content.ClipData clip = data.getClipData();
+        if (clip != null) for (int i = 0; i < clip.getItemCount(); i++) selected.add(clip.getItemAt(i).getUri());
+        worker.execute(() -> {
+            JSONArray files = new JSONArray();
+            String failure = null;
+            for (Uri uri : selected) {
+                try { files.put(selectedPhoto(uri)); }
+                catch (Exception e) { failure = e.getMessage(); }
+            }
+            if (failure != null) event("error", "Skipped " + (selected.size() - files.length()) + " document(s): " + failure);
+            if (files.length() == 0) return;
+            try {
+                JSONObject found = new JSONObject().put("kind", "files").put("files", files);
+                if (album >= 0) found.put("album", album);
+                events.add(found);
+            } catch (org.json.JSONException e) { event("error", e.toString()); }
+        });
+    }
     private void picker(int code) {
         runOnUiThread(() -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
@@ -102,8 +146,12 @@ public final class MainActivity extends NativeActivity {
             return;
         }
         // A cancelled picker must not assign its album to a later request.
-        long album = request == OPEN ? openAlbum : -1;
-        if (request == OPEN) openAlbum = -1;
+        long album = request == OPEN || request == PHOTOS ? openAlbum : -1;
+        if (request == OPEN || request == PHOTOS) openAlbum = -1;
+        if (request == PHOTOS) {
+            if (result == RESULT_OK && data != null) importSelection(data, album);
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         try {
@@ -590,6 +638,7 @@ public final class MainActivity extends NativeActivity {
                 }
                 // Check the LAN build server for a newer APK and hand it to the system installer.
                 case "update": Updater.start(this); r.put("value", true); break;
+                case "photos": openAlbum = q.optLong("album", -1); photoPicker(PHOTOS, true); break;
                 case "open": recursive = q.optBoolean("recursive"); openAlbum = q.optLong("album", -1); picker(OPEN); break;
                 case "destination": picker(DESTINATION); break;
                 case "exportDestination": r.put("value", prefs.getBoolean("createDocument", false) ? "Android Save As" : prefs.getString("destination", "")); break;

@@ -366,6 +366,7 @@ pub enum PickedAspect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FolderImport {
     pub album: Option<u64>,
+    pub individual: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
