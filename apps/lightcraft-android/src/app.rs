@@ -489,6 +489,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let keywords = bridge.clone();
     let save_keywords = bridge.clone();
     let browser = bridge.clone();
+    let updater = bridge.clone();
     let locate_bridge = bridge.clone();
     let destination_bridge = bridge.clone();
     let services = Services {
@@ -505,6 +506,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
             None
         })),
         open_url: Some(Box::new(move |url| browser.call(json!({"op":"browser", "url":url})).map(|_| ()))),
+        host_update: Some(Box::new(move || updater.call(json!({"op":"update"})).map(|_| ()))),
         pick_export_folder: Some(Box::new(move || {
             let _ = destination_bridge.call(json!({"op":"destination"}));
             None
@@ -2156,13 +2158,6 @@ impl eframe::App for App {
                     } else {
                         self.inner.toast_error(&ctx, "Open an album first");
                     }
-                }
-                // Check the LAN build server for a newer APK; the host downloads it and asks the
-                // system to install it over this build (same signing key).
-                let update_button = ui.button("Update");
-                lightcraft_ui_egui::widgets::register(ui, "button:update", update_button.rect);
-                if update_button.clicked() {
-                    let _ = self.bridge.call(json!({"op": "update"}));
                 }
                 if ui.button("Add Album from Destination").clicked() {
                     self.destination_pick = Some(DestinationPick::Add);

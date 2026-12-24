@@ -2170,7 +2170,10 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             app.ui.dialog = Some(Dialog::About);
             Ok(Value::Null)
         }
-        "app.checkForUpdates" => crate::updates_ui::check(app),
+        "app.checkForUpdates" => match app.services.host_update.as_mut() {
+            Some(check) => check().map(|_| Value::Null),
+            None => crate::updates_ui::check(app),
+        },
         "photo.editInPhotoCraft" => edit_in(app, ctx, p, true),
         "photo.editInExternal" => edit_in(app, ctx, p, false),
         "photo.openOriginalInExternal" => open_original_in(app, ctx, p),

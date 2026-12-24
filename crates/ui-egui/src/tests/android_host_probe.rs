@@ -59,6 +59,13 @@ fn tablet_import_uses_the_requested_album_and_never_the_export_picker() {
 }
 
 #[test]
+fn tablet_help_uses_the_host_updater() {
+    let services = Services { host_update: Some(Box::new(|| Err("Android updater reached".into()))), ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), services);
+    assert_eq!(app.run("app.checkForUpdates", serde_json::json!({})).unwrap_err(), "Android updater reached");
+}
+
+#[test]
 fn tablet_menus_are_visible_above_the_search_bar_in_both_orientations() {
     for (width, height) in [(800.0, 1280.0), (1280.0, 800.0)] {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });

@@ -160,6 +160,8 @@ pub struct Services {
     pub pick_lightroom_catalog: Option<PickFolder>,
     /// Open a web link in the browser (Help menu, About, Discord button).
     pub open_url: Option<OpenUrlFn>,
+    /// An installer managed by the host, such as Android's APK updater.
+    pub host_update: Option<Box<dyn FnMut() -> Result<(), String>>>,
     /// Open a file in an external editor (Edit in External Editor; desktop only).
     pub open_with: Option<OpenWithFn>,
     /// Open several files with one start of the editor (Open Original; desktop only): an editor
