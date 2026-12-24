@@ -697,9 +697,9 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
     if opts.destination_mode == D::SpecificFolder {
         field(ui, "Folder", |ui| {
             trailing_button_row(ui, |ui| {
-                if app.services.pick_folder.is_some()
+                if (app.services.pick_export_folder.is_some() || app.services.pick_folder.is_some())
                     && button(ui, "exportChooseFolder", "Choose…", true)
-                    && let Some(pick) = app.services.pick_folder.as_mut()
+                    && let Some(pick) = app.services.pick_export_folder.as_mut().or(app.services.pick_folder.as_mut())
                     && let Some(d) = pick()
                 {
                     *dir = d;

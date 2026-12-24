@@ -487,7 +487,7 @@ pub fn run(android: android_activity::AndroidApp) -> Result<(), String> {
     let b = bridge.clone();
     let destination_bridge = bridge.clone();
     let services = Services {
-        pick_folder: Some(Box::new(move || {
+        pick_export_folder: Some(Box::new(move || {
             let _ = destination_bridge.call(json!({"op":"destination"}));
             None
         })),
