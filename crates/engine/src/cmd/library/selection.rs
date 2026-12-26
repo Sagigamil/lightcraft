@@ -373,7 +373,7 @@ fn property_targets(s: &Session, p: &Value) -> Result<Vec<PhotoId>> {
         if ph.local || ph.deleted {
             continue;
         }
-        if let Some((folder, stem)) = variant_key(&ph)
+        if let Some((folder, stem)) = variant_key(ph)
             && want.iter().any(|(f, n, name)| *f == folder && *n == stem && *name != ph.file_name.to_lowercase())
         {
             ids.push(ph.id);

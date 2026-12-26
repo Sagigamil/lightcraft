@@ -2,7 +2,7 @@
 use android_activity::AndroidApp;
 use jni::{
     JavaVM,
-    objects::{GlobalRef, JObject, JString, JValue},
+    objects::{GlobalRef, JString, JValue},
 };
 use std::sync::Arc;
 
@@ -15,16 +15,7 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn new(app: AndroidApp) -> Result<Arc<Self>, String> {
-        // SAFETY: AndroidApp provides the live process JavaVM; retaining app and a
-        // global activity reference keeps both valid for every attached worker.
-        let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
-        let activity = {
-            let env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-            // SAFETY: this is AndroidApp's live global Activity reference. JObject
-            // does not delete it; new_global_ref creates our own owned reference.
-            let borrowed = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
-            env.new_global_ref(borrowed).map_err(|e| e.to_string())?
-        };
+        let (vm, activity) = lightcraft_sysmem::android::activity_refs(&app).map_err(|e| e.to_string())?;
         Ok(Arc::new(Self { vm, activity, _app: app }))
     }
 
@@ -77,10 +68,9 @@ impl Bridge {
     }
 }
 
-// SAFETY: android-activity resolves this exact ABI symbol, with a valid AndroidApp.
-// The symbol is defined once in this cdylib; unwinding never crosses the boundary.
-#[unsafe(no_mangle)]
-fn android_main(app: AndroidApp) {
+lightcraft_sysmem::android_entry!(run_activity);
+
+fn run_activity(app: AndroidApp) {
     let error_path = app.internal_data_path().map(|p| p.join("startup-error.txt"));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::app::run(app)));
     let error = match result {

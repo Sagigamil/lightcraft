@@ -241,7 +241,19 @@ impl Worker {
     /// Queue an unload of the model and the cached photo; returns at once.
     pub fn unload(&mut self) {
         let (reply, _) = mpsc::channel();
-        let job = Job { dir: PathBuf::new(), key: 0, render: None, missing: None, kind: Kind::Unload, tag: Tag::Wait, reply, npu: None, mobile: None, alternatives: Vec::new(), selected: 0 };
+        let job = Job {
+            dir: PathBuf::new(),
+            key: 0,
+            render: None,
+            missing: None,
+            kind: Kind::Unload,
+            tag: Tag::Wait,
+            reply,
+            npu: None,
+            mobile: None,
+            alternatives: Vec::new(),
+            selected: 0,
+        };
         if let Err(e) = self.submit(job) {
             log::warn!("could not queue the AI model unload: {e}");
         }
@@ -282,7 +294,7 @@ impl Worker {
 
 /// A loaded model: SAM 3 (candle) or MobileSAM (external runtime).
 enum Model {
-    Sam3(Sam3),
+    Sam3(Box<Sam3>),
     Mobile(MobileSam),
 }
 
@@ -406,10 +418,10 @@ fn model<'a>(state: &'a mut State, shared: &Shared, job: &Job, placement: Placem
         let t = web_time::Instant::now();
         let m = match &job.mobile {
             Some(runtime) => Model::Mobile(MobileSam::new(runtime.clone())),
-            None => Model::Sam3(match placement {
+            None => Model::Sam3(Box::new(match placement {
                 Placement::Gpu => Sam3::load(&job.dir)?,
                 Placement::Cpu => Sam3::load_cpu(&job.dir)?,
-            }),
+            })),
         };
         log::info!("AI model loaded in {:?}", t.elapsed());
         state.model = Some((job.dir.clone(), m));
@@ -664,7 +676,19 @@ mod tests {
     fn job(tag: Tag, reply: &mpsc::Sender<Outcome>) -> Job {
         // an empty folder: loading fails with an error (no model files)
         let dir = std::env::temp_dir().join(format!("lc-sam3-worker-none-{}", std::process::id()));
-        Job { dir, key: 1, render: None, missing: None, kind: Kind::Prepare, tag, reply: reply.clone(), npu: None, mobile: None, alternatives: Vec::new(), selected: 0 }
+        Job {
+            dir,
+            key: 1,
+            render: None,
+            missing: None,
+            kind: Kind::Prepare,
+            tag,
+            reply: reply.clone(),
+            npu: None,
+            mobile: None,
+            alternatives: Vec::new(),
+            selected: 0,
+        }
     }
 
     #[test]

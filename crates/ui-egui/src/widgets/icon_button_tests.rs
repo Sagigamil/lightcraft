@@ -188,7 +188,6 @@ fn primary_release_secondary_click_and_cancel_have_distinct_results() {
     frames.frame(vec![Event::PointerMoved(outside), pointer(outside, PointerButton::Primary, false)], &mut draw);
     frames.frame(vec![pointer(outside, PointerButton::Primary, true)], &mut draw);
     frames.frame(vec![Event::PointerMoved(at), pointer(at, PointerButton::Primary, false)], &mut draw);
-    drop(draw);
     assert_eq!(activations, 1);
 }
 
@@ -209,7 +208,6 @@ fn long_primary_release_keeps_sdk_result_through_tooltip_chains() {
     frames.time += 2.0;
     frames.frame(vec![], &mut draw);
     frames.frame(vec![pointer(at, PointerButton::Primary, false)], &mut draw);
-    drop(draw);
     assert_eq!(activations, [false], "SDK primary-release activation is not egui's duration-limited click");
 }
 
@@ -238,7 +236,6 @@ fn explicit_disabled_scope_disabled_and_read_only_reject_activation_without_resi
         frames.frame(vec![], &mut draw);
         frames.frame(key(Key::Enter, false), &mut draw);
         frames.frame(key(Key::Space, false), &mut draw);
-        drop(draw);
         assert_eq!(activations, 0, "mode={mode}");
         assert_eq!(frames.nodes.get("Forward").unwrap().is_disabled(), mode != 2);
     }
@@ -287,7 +284,6 @@ fn real_tool_strip_changes_panel_by_pointer_enter_and_space() {
             frames.click(frames.rect("icon:crop").center(), PointerButton::Primary, &mut draw);
         }
         frames.frame(vec![], &mut draw);
-        drop(draw);
         assert_eq!(app.ui.right, crate::state::RightPanel::Crop, "{activation:?}");
         assert_eq!(frames.nodes.get("Crop & Geometry").unwrap().toggled(), Some(egui::accesskit::Toggled::True), "the current tool reports pressed");
     }
@@ -305,7 +301,6 @@ fn real_tool_strip_unavailable_photo_controls_do_not_activate() {
     frames.ctx.memory_mut(|m| m.request_focus(hit.id));
     frames.frame(vec![], &mut draw);
     frames.frame(key(Key::Enter, false), &mut draw);
-    drop(draw);
     assert_eq!(app.ui.right, crate::state::RightPanel::Info);
     assert!(frames.nodes.get("Crop & Geometry").unwrap().is_disabled());
 }
@@ -388,7 +383,6 @@ fn real_calendar_opens_by_enter_escape_preserves_value_and_pick_returns_changed_
     assert!(frames.rects.iter().any(|(id, _)| id == "datePickerCell:2026-08-15:fixture"));
     frames.frame(key(Key::Escape, false), &mut draw);
     frames.frame(vec![], &mut draw);
-    drop(draw);
     assert_eq!(value, Some(original));
     assert!(!changed);
     assert!(!crate::dialogs::popup_open(&frames.ctx));
@@ -399,7 +393,6 @@ fn real_calendar_opens_by_enter_escape_preserves_value_and_pick_returns_changed_
     frames.frame(vec![], &mut draw);
     frames.click(frames.rect("datePickerCell:2026-08-15:fixture").center(), PointerButton::Primary, &mut draw);
     frames.frame(vec![], &mut draw);
-    drop(draw);
     assert_eq!(value, PickedDate::parse("2026-08-15"));
     assert!(changed, "the public DatePicker Response remains changed when a date is picked");
     assert!(!crate::dialogs::popup_open(&frames.ctx));
@@ -416,7 +409,6 @@ fn actual_app_letter_shortcut_still_routes_when_no_control_owns_focus() {
     };
     frames.settle(&mut draw);
     frames.frame(key(Key::E, false), &mut draw);
-    drop(draw);
     assert_eq!(app.ui.right, crate::state::RightPanel::Edit);
 }
 
@@ -442,7 +434,6 @@ fn focused_leaf_does_not_consume_letter_shortcuts_or_add_duplicate_tab_stops() {
     frames.frame(key(Key::Tab, true), &mut draw);
     assert_eq!(frames.ctx.memory(|m| m.focused()), Some(first));
     frames.frame(key(Key::E, false), &mut draw);
-    drop(draw);
     assert!(saw_letter);
     assert!(!clicked, "the tooltip's E hint is not a new activation binding");
 }

@@ -354,6 +354,13 @@ fn services(
             w.open_with_url_and_target(url, "_blank").map(|_| ()).map_err(|_| "the browser blocked the new tab".to_string())
         })),
         pick_folder: None,
+        host_folder_import: false,
+        host_sync: false,
+        locate_document: None,
+        pick_export_folder: None,
+        host_menu: None,
+        storage_menu: None,
+        host_update: None,
         // the browser reports prefers-color-scheme to egui
         system_theme: None,
     }

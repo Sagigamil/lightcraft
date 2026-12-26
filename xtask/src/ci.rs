@@ -139,6 +139,10 @@ fn translation_gaps() {
     });
     let ran = binary.and_then(|binary| {
         let mut c = Command::new(&binary);
+        // This executable runs outside cargo test. Give it the UI crate's manifest
+        // directory instead of inheriting xtask's directory from cargo run.
+        let ui = root().join("crates/ui-egui");
+        c.current_dir(&ui).env("CARGO_MANIFEST_DIR", &ui);
         c.args(["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"]);
         run(c, &format!("{} --exact {TRANSLATION_GAPS_TEST} --nocapture --quiet", binary.display()))
     });

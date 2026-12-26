@@ -6,7 +6,7 @@
 //! everything ever decoded. `malloc_zone_pressure_relief` (libSystem) returns those pages now.
 //! Elsewhere (glibc, Windows) blocks this large are unmapped when freed: nothing to do.
 //!
-//! This is one of LightCraft's two crates allowed `unsafe` (FFI calls, in `macos` and `win32`). Its
+//! This is one of LightCraft's two crates allowed `unsafe` (FFI calls, in `macos`, `win32` and `android`). Its
 //! API is safe, and on failure or on other platforms it simply releases nothing.
 //!
 //! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
@@ -17,6 +17,43 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod limits;
+
+/// The native activity owns the VM and holds a global activity reference.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub mod android {
+    use android_activity::AndroidApp;
+    use jni::{
+        JavaVM,
+        objects::{GlobalRef, JObject},
+    };
+
+    /// Acquire an owned global reference for calls from worker threads.
+    pub fn activity_refs(app: &AndroidApp) -> jni::errors::Result<(JavaVM, GlobalRef)> {
+        // SAFETY: the VM comes from a live AndroidApp and lives for the process.
+        let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }?;
+        let activity = {
+            let env = vm.attach_current_thread()?;
+            // SAFETY: AndroidApp keeps this global reference live while it is
+            // borrowed. Only the independent global reference leaves this scope.
+            let borrowed = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+            env.new_global_ref(borrowed)?
+        };
+        Ok((vm, activity))
+    }
+
+    /// Define the single Rust entry point required by android-activity in the host cdylib.
+    #[macro_export]
+    macro_rules! android_entry {
+        ($run:path) => {
+            // SAFETY: the native activity resolves this fixed symbol with exactly this signature.
+            #[unsafe(no_mangle)]
+            fn android_main(app: ::android_activity::AndroidApp) {
+                $run(app)
+            }
+        };
+    }
+}
 
 pub use limits::{available, effective_total};
 

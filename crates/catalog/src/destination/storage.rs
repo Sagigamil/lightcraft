@@ -1,4 +1,4 @@
-use super::*;
+use super::{EditDocument, Error, Manifest, Result, valid_hash, validate_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

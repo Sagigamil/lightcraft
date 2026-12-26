@@ -136,26 +136,15 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
             Some(w) => format!("worst {:.1} ms = CPU {:.1} + wait {:.1}", w.dt * 1e3, w.cpu * 1e3, (w.dt - w.cpu).max(0.0) * 1e3),
             None => "worst –".to_string(),
         },
-        format!(
-            "UI CPU {:.1} ms (logic {:.1} + ui {:.1})",
-            app.perf.host_frame_ms.unwrap_or(0.0),
-            app.perf.logic_ms,
-            app.perf.frame_ms
-        ),
-        format!(
-            "logic: prep {:.0} + polls {:.0} + pumps {:.0} ms",
-            app.perf.prep_ms, app.perf.polls_ms, app.perf.pumps_ms
-        ),
+        format!("UI CPU {:.1} ms (logic {:.1} + ui {:.1})", app.perf.host_frame_ms.unwrap_or(0.0), app.perf.logic_ms, app.perf.frame_ms),
+        format!("logic: prep {:.0} + polls {:.0} + pumps {:.0} ms", app.perf.prep_ms, app.perf.polls_ms, app.perf.pumps_ms),
         format!("render frame {:.1} ms", app.renderer.last_main_ms),
         match window {
             Some(t) => format!("render window {:.1} ms", t.ms),
             None => "render window –".to_string(),
         },
         format!("renders: {} queued, {} running, {renders_s}/s ({discarded_s} thrown away)", app.renderer.queued(), app.renderer.in_flight()),
-        format!(
-            "GPU: {device} ({})",
-            if lightcraft_engine::gpu::on_window_device() { "window device" } else { "own device" }
-        ),
+        format!("GPU: {device} ({})", if lightcraft_engine::gpu::on_window_device() { "window device" } else { "own device" }),
         format!("GPU mem {:.0} MB (+{:.0} pooled)", mb(mem.allocated), mb(mem.pooled)),
     ];
 

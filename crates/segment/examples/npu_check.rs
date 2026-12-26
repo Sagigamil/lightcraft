@@ -65,10 +65,7 @@ fn main() {
         let nb: f64 = b.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>().sqrt();
         let max_err = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         let mean_err = a.iter().zip(b).map(|(x, y)| f64::from((x - y).abs())).sum::<f64>() / a.len() as f64;
-        eprintln!(
-            "tokens vs CPU: cosine {:.6}, max abs err {max_err:.3e}, mean abs err {mean_err:.3e}",
-            dot / (na * nb)
-        );
+        eprintln!("tokens vs CPU: cosine {:.6}, max abs err {max_err:.3e}, mean abs err {mean_err:.3e}", dot / (na * nb));
         enc_cpu = Some(enc);
     }
 

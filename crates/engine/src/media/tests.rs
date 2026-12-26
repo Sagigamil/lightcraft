@@ -398,7 +398,7 @@ fn fallback_job(dir: &std::path::Path) -> RenderJob {
         path: dir.join("offline.raw").to_string_lossy().into(),
         max_edge: 64,
         loader: None,
-        fallback: Some(path),
+        fallback: Some(Box::new(path)),
         denoise: None,
         camera_profile: None,
         outliers: false,

@@ -386,7 +386,7 @@ mod tests {
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 started.send(n).unwrap();
                 released.lock().unwrap().recv().unwrap();
-                if n == 0 { previous } else { !previous }
+                Some(if n == 0 { previous } else { !previous })
             }));
             a.run_in_background(Arc::new(|| {}));
             assert_eq!(a.exists("changed"), None);
@@ -413,7 +413,7 @@ mod tests {
                 started.send(()).unwrap();
                 released.lock().unwrap().recv().unwrap();
             }
-            true
+            Some(true)
         }));
         a.run_in_background(Arc::new(|| {}));
         assert!(a.sweep(vec!["changed".into()]));
@@ -480,7 +480,7 @@ mod tests {
             a.set_probe(Arc::new(move |_| {
                 started.send(()).unwrap();
                 held(&proceed).recv().unwrap();
-                false
+                Some(false)
             }));
             a.run_in_background(Arc::new(|| {}));
             if asked {

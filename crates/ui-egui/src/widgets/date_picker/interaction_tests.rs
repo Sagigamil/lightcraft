@@ -521,7 +521,6 @@ fn outside_click_dismisses_without_selecting_or_stealing_another_field_focus() {
     frames.click("outside", PointerButton::Primary, &mut draw);
     assert!(!crate::dialogs::popup_open(&frames.ctx));
     assert_eq!(frames.ctx.memory(|m| m.focused()), Some(frames.hit("outside").id));
-    drop(draw);
     assert_eq!(picker.value, PickedDate::parse("2026-08-14"));
     assert_eq!(picker.changes, 0);
 }

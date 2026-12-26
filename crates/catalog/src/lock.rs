@@ -142,7 +142,15 @@ impl LibraryLock {
             log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
             // what is at the name now, not the error's kind, which a file system can give for other reasons too
             let refused_entry = std::fs::symlink_metadata(dir.join(LOCK)).is_ok_and(|m| !m.file_type().is_file());
-            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, refused_entry, why: Some(why.to_string()) }
+            LibraryLock {
+                dir: dir.to_path_buf(),
+                file: None,
+                held: false,
+                folder: folder.clone(),
+                note: None,
+                refused_entry,
+                why: Some(why.to_string()),
+            }
         };
         // never through a link at the name, which would create or lock a file elsewhere (issue #2552)
         let file = match crate::safe_file::open_or_create_regular(&dir.join(LOCK), OpenOptions::new().read(true).write(true)) {

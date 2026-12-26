@@ -721,7 +721,7 @@ impl DestinationJob {
         let queue: Vec<usize> = self.photos.iter().enumerate().filter(|(_, p)| p.in_library()).map(|(i, _)| i).collect();
         // Spawn enough threads for the largest setting; the shared gate decides how many actually
         // run, so changing the worker count takes effect on running jobs too.
-        let worker_count = queue.len().min(16).max(1);
+        let worker_count = queue.len().clamp(1, 16);
         let next = AtomicUsize::new(0);
         let completed = AtomicU64::new(0);
         let files_done = AtomicU64::new(0);
@@ -734,11 +734,6 @@ impl DestinationJob {
         let checkpointed = Mutex::new(Instant::now());
         // One photo's outcome. A missing original is a per-photo skip; anything else fails the job
         // (transport and checksum errors are retried by the host, the rest need the user).
-        enum Stage {
-            /// The photo, and its edit document when this run can vouch for it (path, SHA-256).
-            Synced(BoundPhoto, PortablePhoto, Option<(String, String)>),
-            Unreadable,
-        }
         // Register this album so the shared gate reserves a fair share for it, and drop the
         // registration as soon as the photo stage ends so publishing is not counted as uploading.
         let job_guard = begin_upload_job(self.album.0);
@@ -794,14 +789,8 @@ impl DestinationJob {
                             .find(|b| b.catalog_id == photo.id)
                             .cloned()
                             .or_else(|| self.verified.lock().ok().and_then(|list| list.iter().find(|b| b.catalog_id == photo.id).cloned()));
-                        let outcome =
-                            sync_photo(io, photo, old.as_ref(), &record, &self.copies, storage.as_mut(), &present, &stage).map(
-                                |synced| match synced {
-                                    Some((bound, portable, edit)) => Stage::Synced(bound, portable, edit),
-                                    None => Stage::Unreadable,
-                                },
-                            );
-                        if let Ok(Stage::Synced(bound, _, _)) = &outcome
+                        let outcome = sync_photo(io, photo, old.as_ref(), &record, &self.copies, (storage.as_mut(), &present), &stage);
+                        if let Ok(Some((bound, _, _))) = &outcome
                             && let Ok(mut list) = self.verified.lock()
                         {
                             list.retain(|b| b.catalog_id != bound.catalog_id);
@@ -817,7 +806,7 @@ impl DestinationJob {
                             }
                         }
                         match outcome {
-                            Ok(Stage::Synced(bound, portable, edit)) => {
+                            Ok(Some((bound, portable, edit))) => {
                                 mark_uploaded_in_run(photo.id);
                                 if let Ok(mut list) = finished.lock() {
                                     list.push((index, bound, portable, edit));
@@ -826,7 +815,7 @@ impl DestinationJob {
                                 let done_files = files_done.fetch_add(1, Ordering::Relaxed) + 1;
                                 progress(DestinationProgress { completed_bytes: done_bytes, total_bytes, files: done_files, total_files, stage: 7 });
                             }
-                            Ok(Stage::Unreadable) => {
+                            Ok(None) => {
                                 log::warn!("destination: {}: can't read the original; skipped for this sync", photo.file_name);
                                 if let Ok(mut list) = skipped.lock() {
                                     list.push((index, photo.id));
@@ -1725,8 +1714,7 @@ fn sync_photo(
     old: Option<&BoundPhoto>,
     record: &DestinationRecord,
     copies: &BTreeMap<PhotoId, String>,
-    storage: &mut dyn DestinationStorage,
-    present: &BTreeMap<String, u64>,
+    (storage, present): (&mut dyn DestinationStorage, &BTreeMap<String, u64>),
     stage: &dyn Fn(u8),
 ) -> std::result::Result<Option<(BoundPhoto, PortablePhoto, Option<(String, String)>)>, String> {
     let fingerprint = photo_fingerprint(photo);

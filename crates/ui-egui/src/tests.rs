@@ -1,10 +1,10 @@
 mod activity;
-#[cfg(test)]
-mod android_host_probe;
 mod aidefringe;
 mod album_picker;
 mod album_remove;
 mod alt_preview;
+#[cfg(test)]
+mod android_host_probe;
 mod appearance;
 mod auto_wb_toast;
 mod before_after;

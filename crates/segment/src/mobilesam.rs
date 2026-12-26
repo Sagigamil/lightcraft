@@ -213,11 +213,7 @@ mod tests {
             Ok(vec![0.0; 64 * 64 * 256])
         }
 
-        fn decode(
-            &self,
-            _embeddings: &[f32],
-            points: &[(f32, f32, bool)],
-        ) -> std::result::Result<Vec<(Vec<f32>, f32)>, String> {
+        fn decode(&self, _embeddings: &[f32], points: &[(f32, f32, bool)]) -> std::result::Result<Vec<(Vec<f32>, f32)>, String> {
             *self.points.lock().unwrap() = points.to_vec();
             Ok((0..4).map(|i| (vec![i as f32; MASK * MASK], i as f32)).collect())
         }
@@ -225,10 +221,7 @@ mod tests {
 
     #[test]
     fn letterboxes_a_wide_photo_and_scales_prompts_to_the_content() {
-        let mock = std::sync::Arc::new(MockRuntime {
-            image: std::sync::Mutex::new(Vec::new()),
-            points: std::sync::Mutex::new(Vec::new()),
-        });
+        let mock = std::sync::Arc::new(MockRuntime { image: std::sync::Mutex::new(Vec::new()), points: std::sync::Mutex::new(Vec::new()) });
         let model = MobileSam::new(mock.clone());
         let rgb = vec![255u8; 200 * 100 * 3];
         let enc = model.encode(&rgb, 200, 100).unwrap();
