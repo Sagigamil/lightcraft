@@ -264,6 +264,11 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         system_theme: appearance::service(),
         host_folder_import: false,
         host_sync: false,
+        locate_document: None,
+        pick_export_folder: None,
+        host_menu: None,
+        storage_menu: None,
+        host_update: None,
     }
 }
 

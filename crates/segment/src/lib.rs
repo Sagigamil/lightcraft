@@ -59,9 +59,9 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use tracker::Click;
-#[cfg(not(target_arch = "wasm32"))]
 pub use mobilesam::{MobileSam, MobileSamRuntime};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tracker::Click;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

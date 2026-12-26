@@ -268,7 +268,6 @@ fn point_controls_disabled_components_ignore_pointer_and_keys() {
             frame(&ctx, vec![key(pressed, Key::Space)], &mut draw);
         }
     }
-    drop(draw);
     assert!(!clicked && !visualize);
 }
 

@@ -190,12 +190,7 @@ fn docked(left: f32, right: f32) -> Workspace {
     let tabbed = Column::new(vec![Group::new(vec![Panel::Tools, Panel::Presets], 0)]).with_width(right);
     let end = Node::dock(DockEdge::End, vec![tabbed]);
     Workspace::new(Layout::new(
-        Some(split(
-            Axis::X,
-            SplitSize::FixedFirst(left),
-            start,
-            split(Axis::X, SplitSize::FixedSecond(right), tabs(Panel::Canvas), end),
-        )),
+        Some(split(Axis::X, SplitSize::FixedFirst(left), start, split(Axis::X, SplitSize::FixedSecond(right), tabs(Panel::Canvas), end))),
         Vec::new(),
     ))
 }

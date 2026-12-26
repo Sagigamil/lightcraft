@@ -740,7 +740,10 @@ impl Session {
             }
             let seg = self.segment_wait(id, kind, None)?;
             let mut polled = Polled::default();
-            self.apply_outcome(worker::Outcome { tag, result: Ok(seg), superseded: false, alternatives: Vec::new(), selected: 0, notice: None }, &mut polled);
+            self.apply_outcome(
+                worker::Outcome { tag, result: Ok(seg), superseded: false, alternatives: Vec::new(), selected: 0, notice: None },
+                &mut polled,
+            );
             match polled.messages.into_iter().next() {
                 Some(e) => Err(e),
                 None => Ok(()),
@@ -1133,11 +1136,28 @@ mod tests {
         let seg = seg_box(4, 0, 0, 4, 2);
         let tag = |mask, op: &str, invert| Tag::NewPrompt { photo, mask, op: op.into(), name: Some("Sky".into()), text: "sky".into(), invert };
         let mut polled = Polled::default();
-        s.apply_outcome(worker::Outcome { tag: tag(None, "add", false), result: Ok(None), superseded: false, notice: None }, &mut polled);
+        s.apply_outcome(
+            worker::Outcome {
+                tag: tag(None, "add", false),
+                result: Ok(None),
+                superseded: false,
+                alternatives: Vec::new(),
+                selected: 0,
+                notice: None,
+            },
+            &mut polled,
+        );
         assert!(s.develop_of(photo).unwrap().masks.is_empty());
         assert!(polled.messages.iter().any(|m| m.contains("Nothing matching")));
         s.apply_outcome(
-            worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None },
+            worker::Outcome {
+                tag: tag(None, "add", false),
+                result: Ok(Some(seg.clone())),
+                superseded: false,
+                alternatives: Vec::new(),
+                selected: 0,
+                notice: None,
+            },
             &mut polled,
         );
         assert!(polled.changed);
@@ -1146,7 +1166,14 @@ mod tests {
         assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { text, seg: Some(stored), .. } if text == "sky" && stored == &seg));
         for op in ["add", "subtract", "intersect"] {
             s.apply_outcome(
-                worker::Outcome { tag: tag(Some(1), op, true), result: Ok(Some(seg.clone())), superseded: false, notice: None },
+                worker::Outcome {
+                    tag: tag(Some(1), op, true),
+                    result: Ok(Some(seg.clone())),
+                    superseded: false,
+                    alternatives: Vec::new(),
+                    selected: 0,
+                    notice: None,
+                },
                 &mut polled,
             );
             let d = s.develop_of(photo).unwrap();
@@ -1163,7 +1190,11 @@ mod tests {
         // the job after which the model runs on the CPU (the GPU failed) says so
         let mut s = Session::with_demo();
         let notice = Some(worker::GPU_FAILED.to_string());
-        s.segmenter.results.0.send(worker::Outcome { tag: Tag::Prepare, result: Ok(None), superseded: false, alternatives: Vec::new(), selected: 0, notice }).unwrap();
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag: Tag::Prepare, result: Ok(None), superseded: false, alternatives: Vec::new(), selected: 0, notice })
+            .unwrap();
         let polled = s.segment_poll();
         assert_eq!(polled.messages, vec![worker::GPU_FAILED.to_string()]);
         assert!(s.segment_poll().messages.is_empty(), "once");
@@ -1209,7 +1240,18 @@ mod tests {
             s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(invert), at: None });
             let tag = Tag::Subject { photo: id, mask, comp: 0, point, request: 999 };
             let found = seg_box(20, 5, 5, 15, 15);
-            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(found.clone())), superseded: false, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome {
+                    tag,
+                    result: Ok(Some(found.clone())),
+                    superseded: false,
+                    alternatives: Vec::new(),
+                    selected: 0,
+                    notice: None,
+                })
+                .unwrap();
             let start = std::time::Instant::now();
             loop {
                 let _ = s.segment_poll();
@@ -1250,7 +1292,11 @@ mod tests {
         }
         for (comp, request) in [(0, 998), (1, 999)] {
             let tag = Tag::Subject { photo: id, mask, comp, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result: Ok(None), superseded: false, alternatives: Vec::new(), selected: 0, notice: None })
+                .unwrap();
         }
         let _ = s.segment_poll();
         for comp in [0, 1] {
@@ -1304,7 +1350,11 @@ mod tests {
         let point = Point::new(0.5, 0.5);
         let send = |s: &mut Session, request, result| {
             let tag = Tag::Subject { photo: id, mask: 5, comp: 0, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result, superseded: false, alternatives: Vec::new(), selected: 0, notice: None })
+                .unwrap();
             s.segment_poll()
         };
         // the latest request is 2: request 1's result is stale
@@ -1353,7 +1403,11 @@ mod tests {
         let point = Point::new(0.5, 0.5);
         let send = |s: &mut Session, comp, request, result| {
             let tag = Tag::Subject { photo: id, mask: 4, comp, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result, superseded: false, alternatives: Vec::new(), selected: 0, notice: None })
+                .unwrap();
             s.segment_poll()
         };
         send(&mut s, 1, 10, Err("boom".into()));
@@ -1400,7 +1454,18 @@ mod tests {
         // a plain Object mask at the same id and component, waiting for its first click
         with_mask(&mut s);
         let tag = Tag::Subject { photo: id, mask: 8, comp: 0, point: Point::new(0.5, 0.5), request: 20 };
-        s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg_box(20, 5, 5, 15, 15))), superseded: false, notice: None }).unwrap();
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome {
+                tag,
+                result: Ok(Some(seg_box(20, 5, 5, 15, 15))),
+                superseded: false,
+                alternatives: Vec::new(),
+                selected: 0,
+                notice: None,
+            })
+            .unwrap();
         assert!(!s.segment_poll().changed);
         let c = s.develop_of(id).unwrap().masks.last().unwrap().components[0].clone();
         assert_eq!((c.shape, c.invert), (waiting(), false), "the Object mask is untouched");
@@ -1473,7 +1538,11 @@ mod tests {
         let send = |s: &mut Session, result| {
             s.segmenter.subjects.insert((id, 3, 0), SubjectFill { request: 7, invert: None, at: None });
             let tag = Tag::Subject { photo: id, mask: 3, comp: 0, point, request: 7 };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, alternatives: Vec::new(), selected: 0, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result, superseded: false, alternatives: Vec::new(), selected: 0, notice: None })
+                .unwrap();
             s.segment_poll()
         };
         let shape = |s: &Session| s.develop_of(id).unwrap().masks[0].components[0].shape.clone();

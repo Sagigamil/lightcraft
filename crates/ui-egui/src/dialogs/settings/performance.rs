@@ -90,7 +90,6 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     ai_masks(app, ui, t);
 }
 
-/// Where AI masks (SAM 3) run: the choice (`segment.settings {runOn}`), what they run on, why not on
 /// What runs AI masks in this build, as Settings -> Performance shows it.
 fn ai_masks(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
@@ -98,11 +97,7 @@ fn ai_masks(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     heading(ui, t, "AI masks");
     let g = &app.session.segmenter;
-    let text = if g.remote_endpoint().is_some() {
-        crate::i18n::tr("Remote worker").to_string()
-    } else {
-        g.backend().to_string()
-    };
+    let text = if g.remote_endpoint().is_some() { crate::i18n::tr("Remote worker").to_string() } else { g.backend().to_string() };
     row(ui, t, "Device", |ui| {
         let r = ui.add(egui::Label::new(RichText::new(text.clone()).color(t.text)).truncate()).on_hover_text(text);
         register(ui, "settings:aiMasksDevice", r.rect);

@@ -184,7 +184,7 @@ impl crate::Session {
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
-        let Some(photo) = self.catalog.photo(id) else { return None };
+        let photo = self.catalog.photo(id)?;
         let p = self.with_destination_copy(photo);
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
         let level = SourceLevel::for_size(if thumb_bucket.is_some() {

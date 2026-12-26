@@ -263,17 +263,15 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     }
     if !a.folder && !a.is_smart() {
         // Destination-backed albums: choose the folder once, then sync, pause and check it here.
-        if app.services.pick_folder.is_some() && app.session.destination_status(a.id).is_none() {
-            if entry("destination", crate::i18n::tr("Choose Destination Folder…")).show(ui)
-                && let Some(root) = app.services.pick_folder.as_mut().and_then(|p| p())
+        if app.services.pick_folder.is_some()
+            && app.session.destination_status(a.id).is_none()
+            && entry("destination", crate::i18n::tr("Choose Destination Folder…")).show(ui)
+            && let Some(root) = app.services.pick_folder.as_mut().and_then(|p| p())
+        {
+            let path = lightcraft_engine::destinations::safe_folder_name(&a.name);
+            if let Err(e) = app.run("destination.configure", json!({"id": a.id.0, "kind": "localFolder", "root": root, "path": path, "name": a.name}))
             {
-                let path = lightcraft_engine::destinations::safe_folder_name(&a.name);
-                if let Err(e) = app.run(
-                    "destination.configure",
-                    json!({"id": a.id.0, "kind": "localFolder", "root": root, "path": path, "name": a.name}),
-                ) {
-                    app.toast(ui.ctx(), e);
-                }
+                app.toast(ui.ctx(), e);
             }
         }
         if let Some(status) = app.session.destination_status(a.id) {
@@ -306,10 +304,11 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
                 {
                     app.toast(ui.ctx(), e);
                 }
-                if ready && entry("destination", crate::i18n::tr("Release Local Copies…")).show(ui) {
-                    if let Err(e) = app.run("destination.release", json!({"id": a.id.0, "deleteAppCopies": true})) {
-                        app.toast(ui.ctx(), e);
-                    }
+                if ready
+                    && entry("destination", crate::i18n::tr("Release Local Copies…")).show(ui)
+                    && let Err(e) = app.run("destination.release", json!({"id": a.id.0, "deleteAppCopies": true}))
+                {
+                    app.toast(ui.ctx(), e);
                 }
                 if let Some(error) = &error {
                     ui.label(error);

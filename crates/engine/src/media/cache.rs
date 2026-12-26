@@ -503,7 +503,7 @@ impl MediaCache {
         if let SourceRef::File { alternate, fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(sp) = smart {
-                *fallback = Some(sp);
+                *fallback = Some(Box::new(sp));
             }
             *camera_profile = wanted;
             *o = outliers;

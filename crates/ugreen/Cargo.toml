@@ -8,7 +8,8 @@ description = "Unofficial UGOS Pro / UGREENlink client: login, OTP, listing, upl
 [lints]
 workspace = true
 
-[dependencies]
+# The UGOS client uses native sockets and a terminal. Match the target of lib.rs.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lightcraft-fetch = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

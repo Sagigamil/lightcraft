@@ -654,8 +654,7 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usiz
         job.rev = rev;
         #[cfg(test)]
         let test_delay = app.missing_count_test_delay;
-        let (n, found, running, ctx, done) =
-            (job.n.clone(), job.found.clone(), job.running.clone(), ui.ctx().clone(), pending.clone());
+        let (n, found, running, ctx, done) = (job.n.clone(), job.found.clone(), job.running.clone(), ui.ctx().clone(), pending.clone());
         let work = move || {
             #[cfg(test)]
             if let Some(d) = test_delay {

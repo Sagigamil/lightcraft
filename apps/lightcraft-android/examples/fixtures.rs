@@ -35,6 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         linearized: false,
         opcodes: OpcodeLists::default(),
         metadata: Default::default(),
+        lens_metadata: Default::default(),
+        pixel_aspect: 1.0,
     };
     let bytes = lightcraft_raw::write_dng(&raw, &DngWriteOptions { compression: DngCompression::Uncompressed, ..Default::default() })?;
     std::fs::write(std::path::Path::new(&dir).join("synthetic-24mp.dng"), bytes)?;

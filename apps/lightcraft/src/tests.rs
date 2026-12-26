@@ -1518,6 +1518,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             outliers: false,
             lens: None,
             reduced: None,
+            alternate: None,
         };
         app.renderer.request(Slot::Main, job, 1);
         entered_rx.recv_timeout(Duration::from_secs(30)).expect("the real render worker entered its loader");

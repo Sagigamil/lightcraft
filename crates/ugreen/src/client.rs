@@ -363,8 +363,7 @@ impl Client {
         // A fresh id per attempt, like the official client: a temp file left by an interrupted
         // slice can be corrupt, so resuming the same id forever would keep failing on it.
         let uuid = format!("{}_1_{}", uuid::Uuid::new_v4(), crypto::md5_hex(bytes));
-        let change_time =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| u64::try_from(d.as_secs()).unwrap_or(u64::MAX)).unwrap_or(0);
+        let change_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let boundary = format!("----LightCraft{}", uuid::Uuid::new_v4());
         let multipart = multipart_body(
             &boundary,

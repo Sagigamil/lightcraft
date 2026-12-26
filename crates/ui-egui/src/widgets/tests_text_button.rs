@@ -216,7 +216,6 @@ fn settings_choices_change_by_pointer_enter_and_space_with_a_visible_focus_ring(
             frames.click(frames.rect("button:settingsPreview-1").center(), PointerButton::Primary, &mut draw);
         }
         frames.frame(vec![], &mut draw);
-        drop(draw);
         assert_eq!(value, 1, "actual Settings choices caller: {activation:?}");
         assert_eq!(frames.nodes.get("Large").unwrap().toggled(), Some(egui::accesskit::Toggled::True));
         let mut rects = vec![];
@@ -254,7 +253,6 @@ fn tab_and_shift_tab_visit_the_real_buttons_once_and_leave_letter_shortcuts_avai
     frames.frame(key(Key::Tab, true), &mut draw);
     assert_eq!(frames.ctx.memory(|m| m.focused()), Some(first));
     frames.frame(key(Key::X, false), &mut draw);
-    drop(draw);
     assert!(!clicked);
     assert!(saw_shortcut, "the app's X shortcut remains its own, not a button activation");
 }
@@ -284,7 +282,6 @@ fn disabled_and_read_only_buttons_reject_pointer_and_keyboard_activation_without
         frames.frame(vec![], &mut draw);
         frames.frame(key(Key::Enter, false), &mut draw);
         frames.frame(key(Key::Space, false), &mut draw);
-        drop(draw);
         assert!(!clicked, "disabled={disabled}");
         assert_eq!(frames.nodes.get("Apply").unwrap().is_disabled(), disabled);
     }
@@ -298,7 +295,6 @@ fn import_dialog_tag_toggle_keeps_its_selected_state_for_pointer_and_keyboard() 
     frames.settle(&mut draw);
     let target = frames.hit("button:importRenameTags");
     frames.click(frames.rect("button:importRenameTags").center(), PointerButton::Primary, &mut draw);
-    drop(draw);
     assert!(open, "actual import-dialog caller opens its help");
     let mut draw = |ui: &mut Ui| open = crate::dialogs::import::tag_toggle(ui, "importRename");
     frames.frame(vec![], &mut draw);
@@ -306,7 +302,6 @@ fn import_dialog_tag_toggle_keeps_its_selected_state_for_pointer_and_keyboard() 
     frames.ctx.memory_mut(|m| m.request_focus(target.id));
     frames.frame(vec![], &mut draw);
     frames.frame(key(Key::Space, false), &mut draw);
-    drop(draw);
     assert!(!open, "Space closes that same help, not a synthetic action");
 }
 
@@ -482,7 +477,6 @@ fn stock_sdk_button_and_dense_adapter_share_primary_and_keyboard_activation() {
                 }
             };
             frames.settle(&mut draw);
-            drop(draw);
             let (id, rect) = target.unwrap();
             let mut draw = |ui: &mut Ui| {
                 if dense {
@@ -498,7 +492,6 @@ fn stock_sdk_button_and_dense_adapter_share_primary_and_keyboard_activation() {
             } else {
                 frames.click(rect.center(), PointerButton::Primary, &mut draw);
             }
-            drop(draw);
             assert_eq!(activations, 1, "SDK oracle parity: dense={dense} key={keycode:?}");
         }
     }

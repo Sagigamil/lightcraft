@@ -2138,10 +2138,7 @@ impl Renderer {
         self.stall_handled = true;
         self.stalls = self.stalls.saturating_add(1);
         let waiting = self.pending.len();
-        log::warn!(
-            "renderer: {waiting} job(s) waited {:.1} s with no result; starting a new pool",
-            since.elapsed().as_secs_f64()
-        );
+        log::warn!("renderer: {waiting} job(s) waited {:.1} s with no result; starting a new pool", since.elapsed().as_secs_f64());
         self.pool.shutdown(std::time::Duration::from_millis(50));
         self.pool = JobPool::new(self.workers);
         #[cfg(not(target_arch = "wasm32"))]

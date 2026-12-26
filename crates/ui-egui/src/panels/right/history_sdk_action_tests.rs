@@ -372,7 +372,6 @@ fn sdk_history_disabled_action_does_not_run_even_when_its_real_rect_is_clicked()
     f.settle(&mut draw);
     let at = f.rect("versionMenu:0:restore").center();
     f.click(at, PointerButton::Primary, &mut draw);
-    drop(draw);
     assert_eq!(activations, 0);
 }
 

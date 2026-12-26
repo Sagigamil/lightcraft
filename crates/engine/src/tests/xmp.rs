@@ -3469,20 +3469,26 @@ fn files_sharing_a_stem_get_their_own_sidecars() {
     s.execute("photo.rate", &json!({"ids": [j.0], "rating": 2})).unwrap();
     // Ratings set directly (not through `photo.rate`, which shares them with same-name files of
     // another extension in this fork): each photo keeps its own value for its own packet.
-    s.commit("Test", lightcraft_catalog::Op::Batch { ops: vec![
-        lightcraft_catalog::Op::SetRating { id: j, rating: 2 },
-        lightcraft_catalog::Op::SetRating { id: p, rating: 5 },
-    ] }).unwrap();
+    s.commit(
+        "Test",
+        lightcraft_catalog::Op::Batch {
+            ops: vec![lightcraft_catalog::Op::SetRating { id: j, rating: 2 }, lightcraft_catalog::Op::SetRating { id: p, rating: 5 }],
+        },
+    )
+    .unwrap();
     let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [j.0, p.0]})).unwrap();
     assert_eq!(r["written"].as_array().unwrap().len(), 2, "{r}");
     let rating = |f: &str| lightcraft_meta::parse_xmp(&std::fs::read_to_string(src.join(f)).unwrap()).unwrap().metadata.rating;
     assert_eq!(rating("IMG_1.xmp"), Some(2));
     assert_eq!(rating("IMG_1.png.xmp"), Some(5));
     // each reads its own back
-    s.commit("Test", lightcraft_catalog::Op::Batch { ops: vec![
-        lightcraft_catalog::Op::SetRating { id: j, rating: 0 },
-        lightcraft_catalog::Op::SetRating { id: p, rating: 0 },
-    ] }).unwrap();
+    s.commit(
+        "Test",
+        lightcraft_catalog::Op::Batch {
+            ops: vec![lightcraft_catalog::Op::SetRating { id: j, rating: 0 }, lightcraft_catalog::Op::SetRating { id: p, rating: 0 }],
+        },
+    )
+    .unwrap();
     s.execute("photo.readMetadataFromFile", &json!({"ids": [j.0, p.0]})).unwrap();
     assert_eq!((s.catalog.photo(j).unwrap().rating, s.catalog.photo(p).unwrap().rating), (2, 5));
     let _ = std::fs::remove_dir_all(&src);

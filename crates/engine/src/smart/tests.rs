@@ -840,7 +840,7 @@ fn review_retention_only_orf_proxy_does_not_hide_a_reconnected_original() {
     let mut media = crate::media::MediaCache::default();
     media.smart_dir = Some(dir.clone());
     let stale = original.to_string_lossy().to_string();
-    media.availability.set_probe(Arc::new(move |p| p != stale && std::path::Path::new(p).exists()));
+    media.availability.set_probe(Arc::new(move |p| Some(p != stale && std::path::Path::new(p).exists())));
     media.file_loader = Some(Arc::new(|_, _, _| Ok((Rgb32f::filled(8, 8, [0.4; 3]), SourceInfo { raw: true, ..Default::default() }))));
     let source = media.source_ref(&photo, crate::media::SourceLevel::Preview).load_source().unwrap();
     assert!(!source.from_proxy && source.info.unwrap().raw);
@@ -872,7 +872,7 @@ fn reconnected_dng_proxy(compatible: bool) {
     let mut media = crate::media::MediaCache::default();
     media.smart_dir = Some(dir.clone());
     let stale = original.to_string_lossy().to_string();
-    media.availability.set_probe(Arc::new(move |p| p != stale && std::path::Path::new(p).exists()));
+    media.availability.set_probe(Arc::new(move |p| Some(p != stale && std::path::Path::new(p).exists())));
     media.file_loader = Some(Arc::new(|_, _, _| Ok((Rgb32f::filled(8, 8, [0.4; 3]), SourceInfo { raw: true, ..Default::default() }))));
     let route = media.source_ref(&photo, crate::media::SourceLevel::Preview);
     assert_eq!(matches!(&route, crate::media::SourceRef::Smart { .. }), compatible);
