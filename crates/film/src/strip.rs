@@ -624,7 +624,10 @@ fn edge_steps(r: &Raster, us: &[usize], v: f32, s: f32, top: bool) -> Vec<f32> {
         .filter_map(|&u| {
             let out = mean_rows(r, u, v - sgn * (gap + win), v - sgn * gap);
             let inn = mean_rows(r, u, v + sgn * gap, v + sgn * (gap + win));
-            (out.is_finite() && inn.is_finite() && out > 1e-6).then(|| (out - inn) / out)
+            if !out.is_finite() || !inn.is_finite() || out <= 1e-6 {
+                return None;
+            }
+            Some((out - inn) / out)
         })
         .collect()
 }

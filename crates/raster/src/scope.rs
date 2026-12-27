@@ -569,7 +569,10 @@ impl ColumnGrid {
     fn share(&self, i: usize) -> Option<f32> {
         let count = *self.counts.get(i)?;
         let in_column = *self.column_pixels.get(i % self.columns.max(1))?;
-        (in_column > 0).then(|| count as f32 / in_column as f32)
+        if in_column == 0 {
+            return None;
+        }
+        Some(count as f32 / in_column as f32)
     }
 
     /// How strongly cell `i` is drawn, 0..=1: its share of its column against the reference share
