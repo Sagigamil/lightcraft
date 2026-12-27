@@ -19,7 +19,7 @@ use lightcraft_segment::{Click, Sam3};
 
 fn read_f32(path: &PathBuf) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect()
 }
 
 fn main() {

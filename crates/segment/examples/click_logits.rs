@@ -10,7 +10,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("SAM3_LOGITS").expect("set SAM3_LOGITS"));
     let click: Vec<f32> = std::env::var("SAM3_CLICK").expect("set SAM3_CLICK=x,y").split(',').map(|v| v.parse().expect("click")).collect();
     let bytes = std::fs::read(&pixels_path).expect("read pixels");
-    let raw: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let raw: Vec<f32> = bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
     assert_eq!(raw.len(), 3 * 1008 * 1008);
     let pixels = Tensor::from_vec(raw, (1, 3, 1008, 1008), &Device::Cpu).expect("pixels");
 

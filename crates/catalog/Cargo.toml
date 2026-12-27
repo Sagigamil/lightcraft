@@ -23,6 +23,9 @@ sha2 = { workspace = true }
 chrono = { workspace = true }
 web-time = { workspace = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [features]
 # `safe_file::without_hard_links`: test-only fault injection, turned on by the `[dev-dependencies]`
 # of the crates whose tests use it, so a shipped binary can't call it.
